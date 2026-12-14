@@ -84,6 +84,10 @@ plugin API. `propose_edit` waits for your decision and returns it
 Linux and macOS. Windows is not supported yet because the bridge uses Unix
 sockets; WSL works.
 
+A socket path can be at most 108 bytes on Linux and 104 on macOS. The default
+data directory stays well under that, but a long `$XDG_DATA_HOME` can go over
+it; `:Mcp` then says it cannot listen.
+
 ## Development
 
 ```sh

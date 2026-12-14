@@ -17,7 +17,9 @@ struct Dirs {
 }
 
 fn dirs() -> Dirs {
-    let tmp = tempfile::tempdir().unwrap();
+    // Under /tmp, not the system temp dir: macOS limits socket paths to 104
+    // bytes, and its per-user temp dir is already about 50.
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let xdg = base.join("share");
     let data = xdg.join("ruvi/plugin-data/ruvi-mcp");
