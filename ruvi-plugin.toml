@@ -7,8 +7,18 @@ protocol    = 1
 description = "Lets MCP agents such as Claude Code see the editor and propose edits for review"
 
 [run]
+# Where Ruvi puts the release executable, which is also where
+# `cargo build --release` puts it when you work on the plugin itself.
 command = ["target/release/ruvi-mcp"]
-build   = ["cargo", "build", "--release", "--locked"]
+
+# One gzipped executable per platform on each GitHub release, listed in the
+# release's SHA256SUMS (`:help plugin-release`). Built by
+# .github/workflows/release.yml, which checks this table against its builds.
+[release.assets]
+x86_64-linux  = "ruvi-mcp-x86_64-linux.gz"
+aarch64-linux = "ruvi-mcp-aarch64-linux.gz"
+x86_64-macos  = "ruvi-mcp-x86_64-macos.gz"
+aarch64-macos = "ruvi-mcp-aarch64-macos.gz"
 
 [activation]
 commands = [{ name = "Mcp", desc = "Start the MCP bridge and show how to connect an agent" }]
