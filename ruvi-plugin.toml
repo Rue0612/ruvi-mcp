@@ -1,0 +1,21 @@
+# Manifest read by Ruvi (`:help plugin-api`).
+
+[plugin]
+name        = "ruvi-mcp"
+version     = "0.1.0"
+protocol    = 1
+description = "Lets MCP agents such as Claude Code see the editor and propose edits for review"
+
+[run]
+command = ["target/release/ruvi-mcp"]
+build   = ["cargo", "build", "--release", "--locked"]
+
+[activation]
+commands = [{ name = "Mcp", desc = "Start the MCP bridge and show how to connect an agent" }]
+startup  = false
+
+[permissions]
+# ui: approval questions and messages; editor-read: buffers, cursor,
+# selection, diagnostics; project-read: open files by path; review: propose
+# edits; listen-local: the socket agents connect to.
+request = ["ui", "editor-read", "project-read", "review", "listen-local"]
