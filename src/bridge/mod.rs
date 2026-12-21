@@ -42,8 +42,7 @@ pub struct Bridge {
 
 impl Bridge {
     #[must_use]
-    pub fn new(host: Host, session: Session, reviews: Reviews) -> Self {
-        let approvals = Approvals::new(&session.data_dir);
+    pub fn new(host: Host, session: Session, reviews: Reviews, approvals: Approvals) -> Self {
         Self {
             host,
             session,
@@ -71,7 +70,10 @@ impl Bridge {
             Answer::Once => Ok(()),
             Answer::Always => {
                 if let Err(err) = self.approvals.allow_always(&client.name) {
-                    eprintln!("ruvi-mcp: cannot remember {}: {err}", client.name);
+                    eprintln!(
+                        "ruvi-mcp: cannot remember {}: {err}",
+                        approvals::sanitize_display(&client.name)
+                    );
                 }
                 Ok(())
             }

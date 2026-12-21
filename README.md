@@ -31,8 +31,7 @@ agent ──stdio──▶ ruvi-mcp connect ──socket──▶ ruvi-mcp (plug
 Add the plugin to Ruvi's `config.toml`:
 
 ```toml
-[[plugin]]
-name    = "ruvi-mcp"
+[plugin.ruvi-mcp]
 url     = "https://github.com/Rue0612/ruvi-mcp"
 version = "0.1"
 allow   = ["ui", "editor-read", "project-read", "review", "listen-local"]
