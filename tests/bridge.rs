@@ -187,18 +187,48 @@ fn ruvi_errors_reach_the_agent_as_tool_errors() {
     ruvi.initialize(&dirs.data, &dirs.root);
     wait_for_socket(&dirs.data.join("sockets"));
     let mut agent = connect(&mut ruvi, &dirs, &dirs.root, "once");
-    let id = agent.call("open_file", &json!({ "path": "../outside.rs" }));
+    let id = agent.call("open_file", &json!({ "path": "src/missing.rs" }));
     let asked = ruvi.expect_request("editor/open");
     ruvi.send(&json!({ "jsonrpc": "2.0", "id": asked["id"],
-                       "error": { "code": -32010, "message": "outside the project" } }));
+                       "error": { "code": -32010, "message": "cannot open file" } }));
     let answer = agent.response(id);
     assert_eq!(answer["result"]["isError"], true, "{answer}");
     assert!(
         tool_output(&answer)
             .as_str()
             .unwrap()
-            .contains("outside the project")
+            .contains("cannot open file")
     );
+    agent.close();
+    ruvi.stop();
+}
+
+#[test]
+fn path_escape_and_data_dir_are_blocked_by_bridge() {
+    let dirs = dirs();
+    let mut ruvi = FakeRuvi::start();
+    ruvi.initialize(&dirs.data, &dirs.root);
+    wait_for_socket(&dirs.data.join("sockets"));
+    let mut agent = connect(&mut ruvi, &dirs, &dirs.root, "once");
+
+    let escape_id = agent.call("open_file", &json!({ "path": "../outside.rs" }));
+    let escape_answer = agent.response(escape_id);
+    assert_eq!(escape_answer["result"]["isError"], true, "{escape_answer}");
+    assert!(
+        tool_output(&escape_answer)
+            .as_str()
+            .unwrap()
+            .contains("outside the project root")
+    );
+
+    let approvals_path = dirs.data.join("approved-clients.json");
+    let data_id = agent.call(
+        "propose_edit",
+        &json!({ "path": approvals_path, "edits": [] }),
+    );
+    let data_answer = agent.response(data_id);
+    assert_eq!(data_answer["result"]["isError"], true, "{data_answer}");
+
     agent.close();
     ruvi.stop();
 }

@@ -53,3 +53,61 @@ fn stale_sockets_are_removed_with_their_info() {
     assert!(live.exists());
     assert!(!dead.exists() && !info_path(&dead).exists());
 }
+
+#[test]
+fn sockets_dir_rejects_symlink_without_changing_target_permissions() {
+    let data = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    fs::set_permissions(target.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let link = data.path().join(SOCKETS_DIR);
+    std::os::unix::fs::symlink(target.path(), &link).unwrap();
+
+    let err = sockets_dir(data.path()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let target_mode = fs::metadata(target.path()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(target_mode, 0o755);
+}
+
+#[test]
+fn write_info_is_owner_only_and_replaces_symlink_atomically() {
+    let data = tempfile::tempdir().unwrap();
+    let victim = data.path().join("victim.txt");
+    fs::write(&victim, "keep").unwrap();
+    let socket = data.path().join("1.sock");
+    let info = info_path(&socket);
+    std::os::unix::fs::symlink(&victim, &info).unwrap();
+
+    write_info(
+        &socket,
+        &SocketInfo {
+            root: PathBuf::from("/p"),
+        },
+    )
+    .unwrap();
+
+    let meta = fs::symlink_metadata(&info).unwrap();
+    assert!(meta.file_type().is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, PRIVATE_FILE_MODE);
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+}
+
+#[test]
+fn remove_stale_leaves_regular_files_and_symlinks_untouched() {
+    let data = tempfile::tempdir().unwrap();
+    let regular = data.path().join("fake.sock");
+    let regular_info = info_path(&regular);
+    fs::write(&regular, "not a socket").unwrap();
+    fs::write(&regular_info, "{}").unwrap();
+
+    let target = data.path().join("target.txt");
+    fs::write(&target, "keep").unwrap();
+    let link = data.path().join("link.sock");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    remove_stale(data.path());
+
+    assert!(regular.exists());
+    assert!(regular_info.exists());
+    assert!(fs::symlink_metadata(&link).is_ok());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+}

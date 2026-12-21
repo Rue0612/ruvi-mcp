@@ -183,7 +183,7 @@ impl Bridge {
 
 impl Bridge {
     fn resolve(&self, raw: &str) -> Result<PathBuf, String> {
-        buffers::resolve(self.session.root.as_deref(), raw)
+        buffers::resolve(self.session.root.as_deref(), &self.session.data_dir, raw)
     }
 
     async fn state(&self) -> Result<EditorState, String> {

@@ -6,11 +6,12 @@
 //! connect. The relay picks the bridge whose project contains its working
 //! directory.
 
-use std::fs;
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,15 @@ use serde::{Deserialize, Serialize};
 pub const SOCKETS_DIR: &str = "sockets";
 /// Mode of the sockets directory: owner only.
 pub const SOCKETS_DIR_MODE: u32 = 0o700;
+/// Mode of the Unix socket file: owner only.
+pub const SOCKET_MODE: u32 = 0o600;
+/// Mode of private metadata and state files: owner only.
+pub const PRIVATE_FILE_MODE: u32 = 0o600;
 const SOCKET_EXT: &str = "sock";
 const INFO_EXT: &str = "json";
+const MAX_TEMP_ATTEMPTS: u32 = 16;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// What `<id>.json` records about one bridge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,13 +40,32 @@ pub struct SocketInfo {
 /// The sockets directory, created with mode 0700 if needed.
 pub fn sockets_dir(data_dir: &Path) -> io::Result<PathBuf> {
     let dir = data_dir.join(SOCKETS_DIR);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(SOCKETS_DIR_MODE)
-        .create(&dir)?;
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => ensure_real_dir(&dir, &meta)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(SOCKETS_DIR_MODE)
+                .create(&dir)?;
+            let meta = fs::symlink_metadata(&dir)?;
+            ensure_real_dir(&dir, &meta)?;
+        }
+        Err(err) => return Err(err),
+    }
     // An older directory may have been created with another mode.
     fs::set_permissions(&dir, fs::Permissions::from_mode(SOCKETS_DIR_MODE))?;
     Ok(dir)
+}
+
+fn ensure_real_dir(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    let kind = meta.file_type();
+    if kind.is_symlink() || !kind.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} must be a real directory", path.display()),
+        ));
+    }
+    Ok(())
 }
 
 /// A new, unique socket path in `dir` (by the current time in nanoseconds;
@@ -57,9 +84,55 @@ pub fn info_path(socket: &Path) -> PathBuf {
     socket.with_extension(INFO_EXT)
 }
 
-/// Writes the info file of `socket`.
+/// Writes the info file of `socket` atomically with mode `0600`.
 pub fn write_info(socket: &Path, info: &SocketInfo) -> io::Result<()> {
-    fs::write(info_path(socket), serde_json::to_vec(info)?)
+    write_private_atomic(&info_path(socket), &serde_json::to_vec(info)?)
+}
+
+/// Atomically writes `bytes` to `path` via a same-directory exclusive temporary
+/// file created with mode `0600`, synced before rename.
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", path.display()),
+        )
+    })?;
+    let name = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("tmp");
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(PRIVATE_FILE_MODE)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                let write_res = file
+                    .write_all(bytes)
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| {
+                        file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))
+                    });
+                drop(file);
+                if let Err(err) = write_res.and_then(|()| fs::rename(&tmp, path)) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "cannot allocate temporary file",
+    ))
 }
 
 /// Removes `socket` and its info file; missing files are fine.
@@ -74,13 +147,20 @@ pub fn remove(socket: &Path) {
 }
 
 /// Removes sockets in `dir` that nobody listens on any more (left by a
-/// bridge that crashed).
+/// bridge that crashed). Non-socket entries are left untouched.
 pub fn remove_stale(dir: &Path) {
     for socket in sockets_in(dir) {
+        if !is_socket_file(&socket) {
+            continue;
+        }
         if UnixStream::connect(&socket).is_err() {
             remove(&socket);
         }
     }
+}
+
+fn is_socket_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
 fn sockets_in(dir: &Path) -> Vec<PathBuf> {

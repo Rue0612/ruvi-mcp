@@ -44,7 +44,7 @@ impl std::error::Error for HostError {}
 type Waiter = oneshot::Sender<Result<Value, HostError>>;
 
 struct Inner {
-    out: mpsc::UnboundedSender<Value>,
+    out: mpsc::Sender<Value>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, Waiter>>,
 }
@@ -59,7 +59,7 @@ impl Host {
     /// A host whose outgoing messages go to `out` (written to stdout by the
     /// writer task).
     #[must_use]
-    pub fn new(out: mpsc::UnboundedSender<Value>) -> Self {
+    pub fn new(out: mpsc::Sender<Value>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 out,
@@ -81,7 +81,7 @@ impl Host {
         let (tx, rx) = oneshot::channel();
         self.lock_pending().insert(id, tx);
         let message = json!({ "jsonrpc": JSONRPC, "id": id, "method": method, "params": params });
-        if self.inner.out.send(message).is_err() {
+        if self.inner.out.send(message).await.is_err() {
             self.lock_pending().remove(&id);
             return Err(HostError::internal("Ruvi is gone"));
         }
@@ -95,8 +95,11 @@ impl Host {
     /// Sends a notification; nothing comes back.
     pub fn notify<P: Serialize>(&self, method: &str, params: &P) {
         let message = json!({ "jsonrpc": JSONRPC, "method": method, "params": params });
-        // A closed channel means the plugin is stopping; nothing to report to.
-        let _ = self.inner.out.send(message);
+        // A closed channel means the plugin is stopping; a full bounded queue
+        // drops the notification instead of blocking the stdin reader loop.
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.inner.out.try_send(message) {
+            eprintln!("ruvi-mcp: outgoing queue full, dropping {method} notification");
+        }
     }
 
     /// Answers a request from Ruvi.
@@ -109,12 +112,14 @@ impl Host {
                 "error": { "code": err.code, "message": err.message },
             }),
         };
-        let _ = self.inner.out.send(message);
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.inner.out.try_send(message) {
+            eprintln!("ruvi-mcp: outgoing queue full, dropping response for {id}");
+        }
     }
 
     /// Asks the writer to stop after the messages already queued.
-    pub fn close(&self) {
-        let _ = self.inner.out.send(Value::Null);
+    pub async fn close(&self) {
+        let _ = self.inner.out.send(Value::Null).await;
     }
 
     /// Hands Ruvi's answer to the request that waits for it. Unknown ids are

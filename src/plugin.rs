@@ -2,16 +2,21 @@
 //! Once initialized, the plugin listens on its Unix socket and serves one
 //! MCP session per agent that connects (through `ruvi-mcp connect`).
 
+use std::fs;
 use std::io;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rmcp::ServiceExt;
 use serde_json::{Value, json};
 use tokio::io::BufReader;
-use tokio::net::UnixListener;
-use tokio::sync::mpsc;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::approvals::Approvals;
 use crate::bridge::{Bridge, Session};
 use crate::framing::{read_message, write_message};
 use crate::host::{Host, HostError};
@@ -26,10 +31,14 @@ use crate::sockets::{self, SocketInfo};
 const LISTEN_GRANT: &str = "listen-local";
 /// The grant `ui/notify` needs; without it, messages go to Ruvi's log.
 const UI_GRANT: &str = "ui";
+/// Bounded queue capacity for outgoing JSON-RPC messages to Ruvi.
+const HOST_CHANNEL_CAPACITY: usize = 256;
+/// Maximum number of concurrent MCP agent connections served by one bridge.
+const MAX_MCP_CONNECTIONS: usize = 16;
 
 /// Runs the plugin until Ruvi sends `exit` or closes stdin.
 pub async fn run() -> io::Result<()> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let (tx, mut rx) = mpsc::channel::<Value>(HOST_CHANNEL_CAPACITY);
     let writer = tokio::spawn(async move {
         let mut out = tokio::io::stdout();
         // `Host::close` queues `null` last, so everything before it is written.
@@ -52,7 +61,8 @@ pub async fn run() -> io::Result<()> {
         }
     }
     plugin.stop();
-    host.close();
+    host.close().await;
+    drop(host);
     let _ = writer.await;
     Ok(())
 }
@@ -175,7 +185,7 @@ impl Plugin {
             self.tell_user(
                 "warn",
                 &format!(
-                    "add {} to allow in its [[plugin]] entry (:help plugin-api)",
+                    "add {} to allow in [plugin.ruvi-mcp] (:help plugin-api)",
                     missing.join(", ")
                 ),
             );
@@ -206,6 +216,14 @@ impl Plugin {
         sockets::remove_stale(&dir);
         let socket = sockets::new_socket_path(&dir);
         let listener = UnixListener::bind(&socket)?;
+        #[cfg(unix)]
+        let expected_uid = match harden_socket(&socket) {
+            Ok(uid) => uid,
+            Err(err) => {
+                sockets::remove(&socket);
+                return Err(err);
+            }
+        };
         let root = session
             .root
             .clone()
@@ -214,8 +232,16 @@ impl Plugin {
             sockets::remove(&socket);
             return Err(err);
         }
+        let approvals = Approvals::new(&session.data_dir);
         let (host, session, reviews) = (self.host.clone(), session.clone(), self.reviews.clone());
-        self.listener = Some(tokio::spawn(accept_loop(listener, host, session, reviews)));
+        self.listener = Some(tokio::spawn(accept_loop(
+            listener,
+            expected_uid,
+            host,
+            session,
+            reviews,
+            approvals,
+        )));
         Ok(socket)
     }
 
@@ -248,8 +274,23 @@ impl Plugin {
     }
 }
 
-/// Serves every agent that connects, each in its own task.
-async fn accept_loop(listener: UnixListener, host: Host, session: Session, reviews: Reviews) {
+#[cfg(unix)]
+fn harden_socket(socket: &Path) -> io::Result<u32> {
+    fs::set_permissions(socket, fs::Permissions::from_mode(sockets::SOCKET_MODE))?;
+    Ok(fs::metadata(socket)?.uid())
+}
+
+/// Serves every same-user agent that connects, up to [`MAX_MCP_CONNECTIONS`]
+/// concurrent sessions, each in its own task.
+async fn accept_loop(
+    listener: UnixListener,
+    expected_uid: u32,
+    host: Host,
+    session: Session,
+    reviews: Reviews,
+    approvals: Approvals,
+) {
+    let permits = Arc::new(Semaphore::new(MAX_MCP_CONNECTIONS));
     loop {
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
@@ -258,7 +299,19 @@ async fn accept_loop(listener: UnixListener, host: Host, session: Session, revie
                 continue;
             }
         };
-        let bridge = Bridge::new(host.clone(), session.clone(), reviews.clone());
+        if !peer_allowed(&stream, expected_uid) {
+            continue;
+        }
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            eprintln!("ruvi-mcp: rejecting connection: at limit of {MAX_MCP_CONNECTIONS} clients");
+            continue;
+        };
+        let bridge = Bridge::new(
+            host.clone(),
+            session.clone(),
+            reviews.clone(),
+            approvals.clone(),
+        );
         tokio::spawn(async move {
             match bridge.serve(stream).await {
                 Ok(running) => {
@@ -266,7 +319,25 @@ async fn accept_loop(listener: UnixListener, host: Host, session: Session, revie
                 }
                 Err(err) => eprintln!("ruvi-mcp: agent connection ended: {err}"),
             }
+            drop(permit);
         });
+    }
+}
+
+fn peer_allowed(stream: &UnixStream, expected_uid: u32) -> bool {
+    match stream.peer_cred() {
+        Ok(cred) if cred.uid() == expected_uid => true,
+        Ok(cred) => {
+            eprintln!(
+                "ruvi-mcp: rejecting connection from uid {} (expected {expected_uid})",
+                cred.uid()
+            );
+            false
+        }
+        Err(err) => {
+            eprintln!("ruvi-mcp: cannot verify peer credentials: {err}");
+            false
+        }
     }
 }
 

@@ -4,9 +4,11 @@ use serde_json::json;
 
 use super::*;
 
+const TEST_CHANNEL_CAPACITY: usize = 16;
+
 #[tokio::test]
 async fn request_gets_the_answer_with_its_id() {
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(TEST_CHANNEL_CAPACITY);
     let host = Host::new(tx);
     let call = tokio::spawn({
         let host = host.clone();
@@ -20,7 +22,7 @@ async fn request_gets_the_answer_with_its_id() {
 
 #[tokio::test]
 async fn ruvi_error_is_passed_on_with_its_code() {
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(TEST_CHANNEL_CAPACITY);
     let host = Host::new(tx);
     let call = tokio::spawn({
         let host = host.clone();
@@ -40,7 +42,7 @@ async fn ruvi_error_is_passed_on_with_its_code() {
 
 #[tokio::test]
 async fn request_fails_when_ruvi_is_gone() {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(TEST_CHANNEL_CAPACITY);
     drop(rx);
     let host = Host::new(tx);
     let err = host
@@ -52,7 +54,7 @@ async fn request_fails_when_ruvi_is_gone() {
 
 #[test]
 fn respond_carries_the_error_code() {
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(TEST_CHANNEL_CAPACITY);
     let host = Host::new(tx);
     host.respond(
         &json!(7),
@@ -64,4 +66,17 @@ fn respond_carries_the_error_code() {
     let sent = rx.try_recv().unwrap();
     assert_eq!(sent["id"], 7);
     assert_eq!(sent["error"]["code"], -32601);
+}
+
+#[tokio::test]
+async fn close_queues_null_sentinel_on_bounded_channel() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let host = Host::new(tx);
+    host.notify("log", &json!({ "message": "hi" }));
+    // Overflowing the 1-slot channel does not block or panic.
+    host.notify("log", &json!({ "message": "dropped" }));
+    let first = rx.recv().await.unwrap();
+    assert_eq!(first["params"]["message"], "hi");
+    host.close().await;
+    assert_eq!(rx.recv().await.unwrap(), Value::Null);
 }

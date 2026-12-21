@@ -34,7 +34,7 @@ pub mod methods {
     pub const REVIEW_PROPOSE: &str = "review/propose";
 }
 
-/// Grants this plugin needs, as named in a `[[plugin]]` `allow` list.
+/// Grants this plugin needs, as named in the `[plugin.ruvi-mcp]` `allow` list.
 pub const REQUIRED_GRANTS: &[&str] = &[
     "ui",
     "editor-read",
