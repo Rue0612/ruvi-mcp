@@ -27,7 +27,7 @@ fn sockets_dir_is_owner_only() {
 
 #[test]
 fn only_bridges_whose_project_contains_cwd_are_candidates() {
-    let data = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir_in("/tmp").unwrap();
     let (mine, _a) = bridge(data.path(), "1", Path::new("/home/rue/ruvi"));
     let (_other, _b) = bridge(data.path(), "2", Path::new("/home/rue/other"));
     let found = candidates(data.path(), Path::new("/home/rue/ruvi/crates"));
@@ -36,7 +36,7 @@ fn only_bridges_whose_project_contains_cwd_are_candidates() {
 
 #[test]
 fn deepest_project_root_comes_first() {
-    let data = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir_in("/tmp").unwrap();
     let (outer, _a) = bridge(data.path(), "1", Path::new("/home/rue"));
     let (inner, _b) = bridge(data.path(), "2", Path::new("/home/rue/ruvi"));
     let found = candidates(data.path(), Path::new("/home/rue/ruvi"));
@@ -45,7 +45,7 @@ fn deepest_project_root_comes_first() {
 
 #[test]
 fn stale_sockets_are_removed_with_their_info() {
-    let data = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir_in("/tmp").unwrap();
     let (live, _listener) = bridge(data.path(), "1", Path::new("/p"));
     let (dead, listener) = bridge(data.path(), "2", Path::new("/p"));
     drop(listener);

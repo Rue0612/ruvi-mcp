@@ -61,7 +61,7 @@ async fn without_listen_local_the_plugin_does_not_listen_and_says_why() {
 #[tokio::test]
 async fn exit_stops_the_loop_and_shutdown_removes_the_socket() {
     let (mut plugin, mut rx) = plugin();
-    let data = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir_in("/tmp").unwrap();
     let granted: Vec<&str> = REQUIRED_GRANTS.to_vec();
     plugin.handle(&json!({ "id": 1, "method": "initialize", "params": {
         "protocolVersion": 1, "granted": granted, "dataDir": data.path(), "root": "/p" } }));

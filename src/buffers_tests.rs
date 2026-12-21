@@ -27,97 +27,129 @@ fn state_with(cwd: &str, paths: &[&str]) -> EditorState {
     }
 }
 
+fn temp_base() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    (tmp, base)
+}
+
 #[test]
 fn relative_paths_resolve_from_the_project_root() {
-    let root = Path::new("/home/rue/ruvi");
-    let data = Path::new("/home/rue/.local/share/ruvi/plugin-data/ruvi-mcp");
+    let (_tmp, base) = temp_base();
+    let root = base.join("rue/ruvi");
+    let data = base.join("rue/.local/share/ruvi/plugin-data/ruvi-mcp");
+    let inside_abs = root.join("src/../lib.rs");
+    let other_abs = base.join("rue/other/file.rs");
     assert_eq!(
-        resolve(Some(root), data, "src/./main.rs").unwrap(),
+        resolve(Some(&root), &data, "src/./main.rs").unwrap(),
         root.join("src/main.rs")
     );
     assert_eq!(
-        resolve(Some(root), data, "/home/rue/ruvi/src/../lib.rs").unwrap(),
+        resolve(Some(&root), &data, inside_abs.to_str().unwrap()).unwrap(),
         root.join("lib.rs")
     );
     assert!(
-        resolve(None, data, "src/main.rs").is_err(),
+        resolve(None, &data, "src/main.rs").is_err(),
         "no root, no guessing"
     );
     assert_eq!(
-        resolve(None, data, "/home/rue/other/file.rs").unwrap(),
-        PathBuf::from("/home/rue/other/file.rs")
+        resolve(None, &data, other_abs.to_str().unwrap()).unwrap(),
+        other_abs
     );
+}
+
+#[test]
+fn resolves_through_symlinked_ancestor_directories() {
+    let (_tmp, base) = temp_base();
+    let real = base.join("real");
+    fs::create_dir_all(&real).unwrap();
+    let alias = base.join("alias");
+    // Relative symlink mirrors macOS /tmp -> private/tmp and /var -> private/var.
+    std::os::unix::fs::symlink("real", &alias).unwrap();
+
+    let root = alias.join("project");
+    let data = alias.join("data");
+    assert_eq!(
+        resolve(Some(&root), &data, "src/./main.rs").unwrap(),
+        real.join("project/src/main.rs")
+    );
+    let err = resolve(Some(&root), &data, "../outside.rs").unwrap_err();
+    assert!(err.contains("outside the project root"), "{err}");
 }
 
 #[test]
 fn rejects_empty_paths_and_null_bytes() {
-    let root = Path::new("/home/rue/ruvi");
-    let data = Path::new("/home/rue/.local/share/ruvi/plugin-data/ruvi-mcp");
-    assert!(resolve(Some(root), data, "").is_err());
-    assert!(resolve(Some(root), data, "src/\0main.rs").is_err());
-    assert!(resolve(None, data, "\0").is_err());
+    let (_tmp, base) = temp_base();
+    let root = base.join("rue/ruvi");
+    let data = base.join("rue/.local/share/ruvi/plugin-data/ruvi-mcp");
+    assert!(resolve(Some(&root), &data, "").is_err());
+    assert!(resolve(Some(&root), &data, "src/\0main.rs").is_err());
+    assert!(resolve(None, &data, "\0").is_err());
 }
 
 #[test]
 fn rejects_parent_traversal_outside_absolute_and_prefix_collision_paths() {
-    let root = Path::new("/home/rue/ruvi");
-    let data = Path::new("/home/rue/.local/share/ruvi/plugin-data/ruvi-mcp");
+    let (_tmp, base) = temp_base();
+    let root = base.join("rue/ruvi");
+    let data = base.join("rue/.local/share/ruvi/plugin-data/ruvi-mcp");
+    let sibling = base.join("rue/ruvi2/src/main.rs");
     for bad in [
         "../outside.rs",
         "src/../../outside.rs",
         "/etc/passwd",
         "/etc/../tmp/x",
-        "/home/rue/ruvi2/src/main.rs",
+        sibling.to_str().unwrap(),
         "../ruvi2/src/main.rs",
     ] {
+        let err = resolve(Some(&root), &data, bad).unwrap_err();
         assert!(
-            resolve(Some(root), data, bad).is_err(),
-            "must reject path outside root: {bad}"
+            err.contains("outside the project root"),
+            "must reject path outside root ({bad}): {err}"
         );
     }
 }
 
 #[test]
 fn rejects_plugin_data_dir_even_without_root_or_when_nested_inside_root() {
-    let root = Path::new("/home/rue");
-    let data = Path::new("/home/rue/.local/share/ruvi/plugin-data/ruvi-mcp");
+    let (_tmp, base) = temp_base();
+    let root = base.join("rue");
+    let data = root.join(".local/share/ruvi/plugin-data/ruvi-mcp");
+    let approvals = data.join("approved-clients.json");
+    let socket_info = data.join("sockets/123.json");
     for secret in [
-        "/home/rue/.local/share/ruvi/plugin-data/ruvi-mcp",
-        "/home/rue/.local/share/ruvi/plugin-data/ruvi-mcp/approved-clients.json",
-        "/home/rue/.local/share/ruvi/plugin-data/ruvi-mcp/sockets/123.json",
+        data.to_str().unwrap(),
+        approvals.to_str().unwrap(),
+        socket_info.to_str().unwrap(),
     ] {
+        let err = resolve(Some(&root), &data, secret).unwrap_err();
         assert!(
-            resolve(Some(root), data, secret).is_err(),
-            "must deny nested data_dir path: {secret}"
+            err.contains("plugin data directory"),
+            "must deny nested data_dir path ({secret}): {err}"
         );
+        let err = resolve(None, &data, secret).unwrap_err();
         assert!(
-            resolve(None, data, secret).is_err(),
-            "must deny data_dir path when root is None: {secret}"
+            err.contains("plugin data directory"),
+            "must deny data_dir path when root is None ({secret}): {err}"
         );
     }
-    assert!(
-        resolve(
-            Some(root),
-            data,
-            ".local/share/ruvi/plugin-data/ruvi-mcp/approved-clients.json"
-        )
-        .is_err()
-    );
+    let err = resolve(
+        Some(&root),
+        &data,
+        ".local/share/ruvi/plugin-data/ruvi-mcp/approved-clients.json",
+    )
+    .unwrap_err();
+    assert!(err.contains("plugin data directory"), "{err}");
     // Sibling prefix collision outside data_dir is still allowed.
-    assert!(
-        resolve(
-            Some(root),
-            data,
-            "/home/rue/.local/share/ruvi/plugin-data/ruvi-mcp-notes/a.md"
-        )
-        .is_ok()
+    let sibling = root.join(".local/share/ruvi/plugin-data/ruvi-mcp-notes/a.md");
+    assert_eq!(
+        resolve(Some(&root), &data, sibling.to_str().unwrap()).unwrap(),
+        sibling
     );
 }
 
 #[test]
 fn rejects_live_dangling_and_looping_symlink_escapes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
+    let (_tmp, base) = temp_base();
     let root = base.join("project");
     let outside = base.join("outside");
     let data = base.join("data");
