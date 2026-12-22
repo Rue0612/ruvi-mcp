@@ -138,13 +138,10 @@ impl Sha256 {
                 self.buffer_len = 0;
             }
         }
-        let mut chunks = data.chunks_exact(BLOCK_LEN);
-        for chunk in &mut chunks {
-            let mut block = [0u8; BLOCK_LEN];
-            block.copy_from_slice(chunk);
-            compress(&mut self.state, &block);
+        let (blocks, rem) = data.as_chunks::<BLOCK_LEN>();
+        for block in blocks {
+            compress(&mut self.state, block);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.buffer[..rem.len()].copy_from_slice(rem);
             self.buffer_len = rem.len();
@@ -169,8 +166,9 @@ impl Sha256 {
         compress(&mut self.state, &block);
 
         let mut digest = [0u8; DIGEST_LEN];
-        for (chunk, word) in digest.chunks_exact_mut(4).zip(self.state) {
-            chunk.copy_from_slice(&word.to_be_bytes());
+        let (words, _) = digest.as_chunks_mut::<4>();
+        for (chunk, word) in words.iter_mut().zip(self.state) {
+            *chunk = word.to_be_bytes();
         }
         digest
     }
@@ -179,6 +177,12 @@ impl Sha256 {
     #[must_use]
     pub fn finalize_hex(self) -> String {
         encode_hex(&self.finalize())
+    }
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -231,43 +235,57 @@ fn encode_hex(digest: &[u8; DIGEST_LEN]) -> String {
 }
 
 fn compress(state: &mut [u32; 8], block: &[u8; BLOCK_LEN]) {
-    let mut w = [0u32; SCHEDULE_LEN];
-    for (slot, bytes) in w[..16].iter_mut().zip(block.chunks_exact(4)) {
-        *slot = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let mut schedule = [0u32; SCHEDULE_LEN];
+    let (words, _) = block.as_chunks::<4>();
+    for (slot, &bytes) in schedule[..16].iter_mut().zip(words) {
+        *slot = u32::from_be_bytes(bytes);
     }
     for i in 16..SCHEDULE_LEN {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
+        let sigma0 = schedule[i - 15].rotate_right(7)
+            ^ schedule[i - 15].rotate_right(18)
+            ^ (schedule[i - 15] >> 3);
+        let sigma1 = schedule[i - 2].rotate_right(17)
+            ^ schedule[i - 2].rotate_right(19)
+            ^ (schedule[i - 2] >> 10);
+        schedule[i] = schedule[i - 16]
+            .wrapping_add(sigma0)
+            .wrapping_add(schedule[i - 7])
+            .wrapping_add(sigma1);
     }
 
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    let [
+        mut h0,
+        mut h1,
+        mut h2,
+        mut h3,
+        mut h4,
+        mut h5,
+        mut h6,
+        mut h7,
+    ] = *state;
     for i in 0..SCHEDULE_LEN {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let temp1 = h
-            .wrapping_add(s1)
+        let sigma1 = h4.rotate_right(6) ^ h4.rotate_right(11) ^ h4.rotate_right(25);
+        let ch = (h4 & h5) ^ ((!h4) & h6);
+        let temp1 = h7
+            .wrapping_add(sigma1)
             .wrapping_add(ch)
             .wrapping_add(ROUND_CONSTANTS[i])
-            .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
+            .wrapping_add(schedule[i]);
+        let sigma0 = h0.rotate_right(2) ^ h0.rotate_right(13) ^ h0.rotate_right(22);
+        let maj = (h0 & h1) ^ (h0 & h2) ^ (h1 & h2);
+        let temp2 = sigma0.wrapping_add(maj);
 
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = temp1.wrapping_add(temp2);
+        h7 = h6;
+        h6 = h5;
+        h5 = h4;
+        h4 = h3.wrapping_add(temp1);
+        h3 = h2;
+        h2 = h1;
+        h1 = h0;
+        h0 = temp1.wrapping_add(temp2);
     }
 
-    for (dst, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+    for (dst, add) in state.iter_mut().zip([h0, h1, h2, h3, h4, h5, h6, h7]) {
         *dst = dst.wrapping_add(add);
     }
 }

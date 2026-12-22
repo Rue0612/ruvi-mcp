@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::approvals::{self, Answer, Approvals};
 use crate::framing::MAX_MESSAGE_LEN;
 use crate::host::Host;
-use crate::peer::PeerIdentity;
+use crate::peer::{PeerCredentials, PeerIdentity};
 use crate::protocol::{
     ConfirmResult, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
     methods,
@@ -77,12 +77,13 @@ pub struct Bridge {
     session: Session,
     reviews: Reviews,
     approvals: Approvals,
+    peer_creds: Option<PeerCredentials>,
     peer_identity: Option<PeerIdentity>,
     initialized: bool,
 }
 
 impl Bridge {
-    /// Creates a bridge for one accepted Unix socket client.
+    /// Creates a bridge with a pre-resolved peer identity (used by unit tests).
     #[must_use]
     pub const fn new(
         host: Host,
@@ -96,7 +97,29 @@ impl Bridge {
             session,
             reviews,
             approvals,
+            peer_creds: None,
             peer_identity,
+            initialized: false,
+        }
+    }
+
+    /// Creates a bridge for an accepted Unix socket peer, deferring executable
+    /// hashing until the client actually sends `initialize`.
+    #[must_use]
+    pub const fn for_peer(
+        host: Host,
+        session: Session,
+        reviews: Reviews,
+        approvals: Approvals,
+        peer_creds: PeerCredentials,
+    ) -> Self {
+        Self {
+            host,
+            session,
+            reviews,
+            approvals,
+            peer_creds: Some(peer_creds),
+            peer_identity: None,
             initialized: false,
         }
     }
@@ -229,7 +252,12 @@ impl Bridge {
     /// Asks the user whether `client` may connect, unless its v2 identity is
     /// already always allowed. When peer binary identity cannot be verified,
     /// `"Always allow"` is never matched or saved (fail-safe to `"Allow once"`).
-    fn approve(&self, client: &ClientInfo) -> Result<(), (i64, String)> {
+    fn approve(&mut self, client: &ClientInfo) -> Result<(), (i64, String)> {
+        if self.peer_identity.is_none()
+            && let Some(creds) = self.peer_creds.take()
+        {
+            self.peer_identity = crate::peer::resolve_identity(creds);
+        }
         if let Some(identity) = self.peer_identity.as_ref()
             && self.approvals.is_always_allowed(&client.name, identity)
         {

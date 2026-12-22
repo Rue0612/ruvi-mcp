@@ -338,8 +338,7 @@ fn accept_loop(listener: &UnixListener, ctx: &AcceptContext) {
             Arc::clone(&active),
         );
         thread::spawn(move || {
-            let identity = peer::resolve_identity(creds);
-            let mut bridge = Bridge::new(host, session, reviews, approvals, identity);
+            let mut bridge = Bridge::for_peer(host, session, reviews, approvals, creds);
             if let Err(err) = bridge.serve(stream) {
                 eprintln!("ruvi-mcp: agent connection ended: {err}");
             }

@@ -46,18 +46,18 @@ impl Bridge {
         arguments: Value,
     ) -> Result<ToolResult, (i64, String)> {
         match name {
-            TOOL_OPEN_FILE => Ok(self.open_file(parse_args(arguments)?)),
+            TOOL_OPEN_FILE => Ok(self.open_file(&parse_args(arguments)?)),
             TOOL_GET_OPEN_BUFFERS => Ok(self.get_open_buffers()),
-            TOOL_READ_BUFFER => Ok(self.read_buffer(parse_args(arguments)?)),
+            TOOL_READ_BUFFER => Ok(self.read_buffer(&parse_args(arguments)?)),
             TOOL_GET_SELECTION => Ok(self.get_selection()),
-            TOOL_GET_DIAGNOSTICS => Ok(self.get_diagnostics(parse_args(arguments)?)),
+            TOOL_GET_DIAGNOSTICS => Ok(self.get_diagnostics(&parse_args(arguments)?)),
             TOOL_PROPOSE_EDIT => Ok(self.propose_edit(parse_args(arguments)?)),
             TOOL_SHOW_MESSAGE => Ok(self.show_message(parse_args(arguments)?)),
             _ => Err((INVALID_PARAMS, format!("unknown tool {name}"))),
         }
     }
 
-    fn open_file(&self, args: OpenFile) -> ToolResult {
+    fn open_file(&self, args: &OpenFile) -> ToolResult {
         let path = self.resolve(&args.path)?;
         let params = OpenParams {
             path: path_string(&path),
@@ -81,7 +81,7 @@ impl Bridge {
         }))
     }
 
-    fn read_buffer(&self, args: ReadBuffer) -> ToolResult {
+    fn read_buffer(&self, args: &ReadBuffer) -> ToolResult {
         let state = self.state()?;
         let (buffer, path) = self.buffer_of(&state, args.path.as_deref())?;
         let lines = match (args.start_line, args.end_line) {
@@ -132,7 +132,7 @@ impl Bridge {
         }))
     }
 
-    fn get_diagnostics(&self, args: GetDiagnostics) -> ToolResult {
+    fn get_diagnostics(&self, args: &GetDiagnostics) -> ToolResult {
         let buffer = match args.path.as_deref() {
             Some(raw) => Some(self.buffer_of(&self.state()?, Some(raw))?.0),
             None => None,

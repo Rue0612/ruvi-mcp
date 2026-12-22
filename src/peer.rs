@@ -13,13 +13,33 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::SystemTime;
 
 use crate::sha256;
 
 /// Maximum peer executable size hashed for `"Always allow"` verification (256 MiB).
 pub const MAX_EXE_HASH_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum verified executable digests retained in the in-memory peer cache.
+const MAX_EXE_CACHE_ENTRIES: usize = 32;
 /// Suffix Linux appends to `/proc/<pid>/exe` when the running binary was unlinked.
 const DELETED_EXE_SUFFIX: &str = " (deleted)";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExeStamp {
+    exe_path: String,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+fn exe_hash_cache() -> &'static Mutex<Vec<(ExeStamp, String)>> {
+    static CACHE: OnceLock<Mutex<Vec<(ExeStamp, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
 
 /// Kernel-reported credentials of a connected Unix domain socket peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +113,8 @@ pub fn resolve_identity(creds: PeerCredentials) -> Option<PeerIdentity> {
 ///
 /// Rejects relative targets, NUL bytes, non-UTF-8 paths, `(deleted)` targets,
 /// non-regular files, path/inode mismatches, and binaries larger than
-/// `max_bytes`.
+/// `max_bytes`. Reuses a bounded in-memory digest cache keyed by path, inode,
+/// size, mtime, and ctime.
 #[must_use]
 pub(crate) fn resolve_exe_from_link(proc_exe_link: &Path, max_bytes: u64) -> Option<PeerIdentity> {
     let target = fs::read_link(proc_exe_link).ok()?;
@@ -106,7 +127,7 @@ pub(crate) fn resolve_exe_from_link(proc_exe_link: &Path, max_bytes: u64) -> Opt
     }
     let mut file = File::open(proc_exe_link).ok()?;
     let open_meta = file.metadata().ok()?;
-    if !open_meta.file_type().is_file() {
+    if !open_meta.file_type().is_file() || open_meta.len() > max_bytes {
         return None;
     }
     // Verify the path still refers to the same inode we opened, rejecting races
@@ -118,7 +139,35 @@ pub(crate) fn resolve_exe_from_link(proc_exe_link: &Path, max_bytes: u64) -> Opt
     {
         return None;
     }
+    let stamp = ExeStamp {
+        exe_path: exe_path.clone(),
+        dev: open_meta.dev(),
+        ino: open_meta.ino(),
+        len: open_meta.len(),
+        modified: open_meta.modified().ok(),
+        ctime_sec: open_meta.ctime(),
+        ctime_nsec: open_meta.ctime_nsec(),
+    };
+    if let Some((_, digest)) = exe_hash_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(cached, _)| cached == &stamp)
+    {
+        return Some(PeerIdentity {
+            exe_path,
+            exe_sha256: digest.clone(),
+        });
+    }
     let exe_sha256 = sha256::hash_reader_bounded(&mut file, max_bytes).ok()?;
+    let mut cache = exe_hash_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= MAX_EXE_CACHE_ENTRIES {
+        cache.remove(0);
+    }
+    cache.push((stamp, exe_sha256.clone()));
+    drop(cache);
     Some(PeerIdentity {
         exe_path,
         exe_sha256,
