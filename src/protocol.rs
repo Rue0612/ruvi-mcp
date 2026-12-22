@@ -5,16 +5,21 @@
 
 use std::path::PathBuf;
 
-use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
 /// Plugin protocol version this plugin speaks.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// JSON-RPC error code for malformed JSON input.
+pub const PARSE_ERROR: i64 = -32700;
+/// JSON-RPC error code for an invalid or rejected request.
+pub const INVALID_REQUEST: i64 = -32600;
 /// JSON-RPC error code for a method nobody implements.
 pub const METHOD_NOT_FOUND: i64 = -32601;
 /// JSON-RPC error code for parameters that do not fit the method.
 pub const INVALID_PARAMS: i64 = -32602;
+/// JSON-RPC error code for internal server or host failures.
+pub const INTERNAL_ERROR: i64 = -32603;
 
 /// Method names, as in Ruvi's `ruvi_protocols::plugin::methods`.
 pub mod methods {
@@ -56,7 +61,7 @@ pub struct InitializeParams {
 }
 
 /// A position in a buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
     /// 0-based line.
     pub line: usize,
@@ -65,7 +70,7 @@ pub struct Position {
 }
 
 /// One replacement of the text between `start` and `end`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextEdit {
     /// Start of the replaced range (inclusive).
     pub start: Position,

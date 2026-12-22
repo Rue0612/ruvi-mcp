@@ -1,21 +1,38 @@
-//! The MCP server one agent talks to: Ruvi's editor as MCP tools.
+//! Pure-`std` JSON-RPC 2.0 MCP server for one agent connection: exposes Ruvi's
+//! editor as 7 MCP tools over newline-delimited JSON on a local Unix socket.
 
 mod params;
+mod schemas;
 mod tools;
 
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use rmcp::handler::server::tool::ToolRouter;
-use rmcp::model::{
-    Implementation, InitializeRequestParams, InitializeResult, ServerCapabilities, ServerConfig,
-};
-use rmcp::service::RequestContext;
-use rmcp::{ErrorData, RoleServer, ServerHandler, tool_handler};
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::approvals::{self, Answer, Approvals};
+use crate::framing::MAX_MESSAGE_LEN;
 use crate::host::Host;
-use crate::protocol::{ConfirmResult, methods};
+use crate::peer::PeerIdentity;
+use crate::protocol::{
+    ConfirmResult, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
+    methods,
+};
 use crate::reviews::Reviews;
+
+/// JSON-RPC version string.
+const JSONRPC_VERSION: &str = "2.0";
+/// Latest MCP protocol version advertised by this server.
+const LATEST_MCP_VERSION: &str = "2025-06-18";
+/// MCP protocol versions negotiated verbatim when requested by a client.
+const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+/// Maximum bytes accepted for a single newline-delimited MCP message.
+pub const MAX_MCP_LINE_BYTES: usize = MAX_MESSAGE_LEN;
+/// Write timeout preventing a stalled MCP client from blocking a worker forever.
+const MCP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Shown to agents once per connection, after `initialize`.
 const INSTRUCTIONS: &str = "Tools to work with the user's Ruvi editor. Lines and columns are \
@@ -30,46 +47,206 @@ pub struct Session {
     pub data_dir: PathBuf,
 }
 
-/// One agent connection.
-#[derive(Clone)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitializeRequest {
+    #[serde(default)]
+    protocol_version: Option<String>,
+    #[serde(default)]
+    client_info: ClientInfo,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ClientInfo {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolCallRequest {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+/// One agent connection served over newline-delimited JSON-RPC 2.0.
 pub struct Bridge {
     host: Host,
     session: Session,
     reviews: Reviews,
     approvals: Approvals,
-    tool_router: ToolRouter<Self>,
+    peer_identity: Option<PeerIdentity>,
+    initialized: bool,
 }
 
 impl Bridge {
+    /// Creates a bridge for one accepted Unix socket client.
     #[must_use]
-    pub fn new(host: Host, session: Session, reviews: Reviews, approvals: Approvals) -> Self {
+    pub const fn new(
+        host: Host,
+        session: Session,
+        reviews: Reviews,
+        approvals: Approvals,
+        peer_identity: Option<PeerIdentity>,
+    ) -> Self {
         Self {
             host,
             session,
             reviews,
             approvals,
-            tool_router: Self::tool_router(),
+            peer_identity,
+            initialized: false,
         }
     }
 
-    /// Asks the user whether `client` may connect, unless it is always
-    /// allowed. `Ok(())` when it may.
-    async fn approve(&self, client: &Implementation) -> Result<(), ErrorData> {
-        if self.approvals.is_always_allowed(&client.name) {
+    /// Serves newline-delimited MCP JSON-RPC frames on `stream` until EOF or error.
+    pub fn serve(&mut self, stream: UnixStream) -> io::Result<()> {
+        let mut writer = stream.try_clone()?;
+        let _ = writer.set_write_timeout(Some(MCP_WRITE_TIMEOUT));
+        let mut reader = BufReader::new(stream);
+        self.serve_io(&mut reader, &mut writer)
+    }
+
+    /// Serves newline-delimited MCP JSON-RPC frames over arbitrary reader/writer.
+    pub(crate) fn serve_io<R: BufRead, W: Write>(
+        &mut self,
+        reader: &mut R,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        let mut line_buf = Vec::new();
+        loop {
+            line_buf.clear();
+            let read = reader
+                .by_ref()
+                .take((MAX_MCP_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut line_buf)?;
+            if read == 0 {
+                return Ok(());
+            }
+            if line_buf.len() > MAX_MCP_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MCP message larger than the limit",
+                ));
+            }
+            let Ok(text) = std::str::from_utf8(&line_buf) else {
+                write_json_line(
+                    writer,
+                    &error_response(&Value::Null, PARSE_ERROR, "non-UTF-8 MCP frame"),
+                )?;
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let response = match serde_json::from_str::<Value>(trimmed) {
+                Ok(message) => self.handle_message(&message),
+                Err(err) => Some(error_response(
+                    &Value::Null,
+                    PARSE_ERROR,
+                    &format!("invalid JSON: {err}"),
+                )),
+            };
+            if let Some(reply) = response {
+                write_json_line(writer, &reply)?;
+            }
+        }
+    }
+
+    /// Handles one decoded JSON-RPC message; returns `None` for notifications.
+    pub(crate) fn handle_message(&mut self, message: &Value) -> Option<Value> {
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            return message.get("id").map(|id| {
+                error_response(id, INVALID_REQUEST, "JSON-RPC request must include method")
+            });
+        };
+        let id = message.get("id")?;
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let outcome = match method {
+            "initialize" => self.handle_initialize(params),
+            "ping" => Ok(json!({})),
+            "tools/list" => self.require_initialized().map(|()| schemas::tools_list()),
+            "tools/call" => self
+                .require_initialized()
+                .and_then(|()| self.handle_tool_call(params)),
+            _ => Err((METHOD_NOT_FOUND, format!("unknown method {method}"))),
+        };
+        Some(match outcome {
+            Ok(result) => json!({ "jsonrpc": JSONRPC_VERSION, "id": id, "result": result }),
+            Err((code, msg)) => error_response(id, code, &msg),
+        })
+    }
+
+    fn require_initialized(&self) -> Result<(), (i64, String)> {
+        if self.initialized {
+            Ok(())
+        } else {
+            Err((
+                INVALID_REQUEST,
+                "MCP session is not initialized; call initialize first".to_owned(),
+            ))
+        }
+    }
+
+    fn handle_initialize(&mut self, params: Value) -> Result<Value, (i64, String)> {
+        let request: InitializeRequest = if params.is_null() {
+            InitializeRequest::default()
+        } else {
+            serde_json::from_value(params)
+                .map_err(|err| (INVALID_PARAMS, format!("invalid initialize params: {err}")))?
+        };
+        self.approve(&request.client_info)?;
+        self.initialized = true;
+        let version = negotiate_version(request.protocol_version.as_deref());
+        Ok(json!({
+            "protocolVersion": version,
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": env!("CARGO_PKG_NAME"),
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "instructions": INSTRUCTIONS,
+        }))
+    }
+
+    fn handle_tool_call(&self, params: Value) -> Result<Value, (i64, String)> {
+        let call: ToolCallRequest = serde_json::from_value(params)
+            .map_err(|err| (INVALID_PARAMS, format!("invalid tools/call params: {err}")))?;
+        let outcome = self.call_tool(&call.name, call.arguments)?;
+        let (text, is_error) = match outcome {
+            Ok(text) => (text, false),
+            Err(err) => (err, true),
+        };
+        Ok(json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": is_error,
+        }))
+    }
+
+    /// Asks the user whether `client` may connect, unless its v2 identity is
+    /// already always allowed. When peer binary identity cannot be verified,
+    /// `"Always allow"` is never matched or saved (fail-safe to `"Allow once"`).
+    fn approve(&self, client: &ClientInfo) -> Result<(), (i64, String)> {
+        if let Some(identity) = self.peer_identity.as_ref()
+            && self.approvals.is_always_allowed(&client.name, identity)
+        {
             return Ok(());
         }
-        let question = approvals::question(&client.name, &client.version);
+        let question =
+            approvals::question(&client.name, &client.version, self.peer_identity.as_ref());
         let answer: ConfirmResult = self
             .host
             .request(methods::UI_CONFIRM, &question)
-            .await
-            .map_err(|err| {
-                ErrorData::internal_error(format!("cannot ask the user: {err}"), None)
-            })?;
+            .map_err(|err| (INTERNAL_ERROR, format!("cannot ask the user: {err}")))?;
         match Answer::from_choice(answer.choice.as_deref()) {
             Answer::Once => Ok(()),
             Answer::Always => {
-                if let Err(err) = self.approvals.allow_always(&client.name) {
+                if let Some(identity) = self.peer_identity.as_ref()
+                    && let Err(err) = self.approvals.allow_always(&client.name, identity)
+                {
                     eprintln!(
                         "ruvi-mcp: cannot remember {}: {err}",
                         approvals::sanitize_display(&client.name)
@@ -77,36 +254,40 @@ impl Bridge {
                 }
                 Ok(())
             }
-            Answer::Deny => Err(ErrorData::invalid_request(
-                "the user denied this connection in Ruvi",
-                None,
+            Answer::Deny => Err((
+                INVALID_REQUEST,
+                "the user denied this connection in Ruvi".to_owned(),
             )),
         }
     }
 }
 
-// The macro writes `async fn`s that do not await; that code is rmcp's.
-// `unknown_lints`: the lint is new in clippy 1.100.
-#[allow(
-    unknown_lints,
-    clippy::unused_async_trait_impl,
-    reason = "generated by rmcp's tool_handler macro"
-)]
-#[tool_handler(router = self.tool_router)]
-impl ServerHandler for Bridge {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::from_build_env())
-            .with_instructions(INSTRUCTIONS)
-    }
-
-    async fn initialize(
-        &self,
-        request: InitializeRequestParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<InitializeResult, ErrorData> {
-        self.approve(&request.client_info).await?;
-        context.peer.set_peer_info(request.clone());
-        self.negotiate_initialize(&request)
-    }
+fn negotiate_version(requested: Option<&str>) -> &'static str {
+    requested
+        .and_then(|v| {
+            SUPPORTED_MCP_VERSIONS
+                .iter()
+                .copied()
+                .find(|&supported| supported == v)
+        })
+        .unwrap_or(LATEST_MCP_VERSION)
 }
+
+fn error_response(id: &Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "id": id,
+        "error": { "code": code, "message": message },
+    })
+}
+
+fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    writer.write_all(&bytes)?;
+    writer.flush()
+}
+
+#[cfg(test)]
+#[path = "mcp_tests.rs"]
+mod tests;

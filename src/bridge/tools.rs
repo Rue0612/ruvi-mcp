@@ -1,34 +1,63 @@
-//! The MCP tools (decision 0007 in Ruvi). Each one is a thin call to Ruvi's
-//! plugin API; errors go back to the agent as tool errors it can read.
+//! The MCP tools (decision 0007 in Ruvi). Each one is a thin synchronous call
+//! to Ruvi's plugin API; errors go back to the agent as tool errors it can read.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use rmcp::handler::server::wrapper::Parameters;
-use rmcp::{tool, tool_router};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::Bridge;
 use super::params::{GetDiagnostics, OpenFile, ProposeEdit, ReadBuffer, ShowMessage};
+use super::schemas::{
+    TOOL_GET_DIAGNOSTICS, TOOL_GET_OPEN_BUFFERS, TOOL_GET_SELECTION, TOOL_OPEN_FILE,
+    TOOL_PROPOSE_EDIT, TOOL_READ_BUFFER, TOOL_SHOW_MESSAGE,
+};
 use crate::buffers;
 use crate::protocol::{
-    DiagnosticsParams, EditorState, LineRange, NotifyParams, OpenParams, OpenResult, ReviewChange,
-    ReviewParams, ReviewProposed, TextParams, TextResult, methods,
+    DiagnosticsParams, EditorState, INVALID_PARAMS, LineRange, NotifyParams, OpenParams,
+    OpenResult, ReviewChange, ReviewParams, ReviewProposed, TextParams, TextResult, methods,
 };
 
 /// Title of a review when the agent gives none.
 const DEFAULT_REVIEW_TITLE: &str = "Edit proposed by an agent";
 
-type ToolResult = Result<String, String>;
+pub(super) type ToolResult = Result<String, String>;
 
 fn to_text<T: Serialize>(value: &T) -> ToolResult {
     serde_json::to_string_pretty(value).map_err(|err| err.to_string())
 }
 
-#[tool_router(vis = "pub(super)")]
+fn parse_args<T: DeserializeOwned>(arguments: Value) -> Result<T, (i64, String)> {
+    let normalized = if arguments.is_null() {
+        json!({})
+    } else {
+        arguments
+    };
+    serde_json::from_value(normalized)
+        .map_err(|err| (INVALID_PARAMS, format!("invalid tool arguments: {err}")))
+}
+
 impl Bridge {
-    #[tool(description = "Open a file in Ruvi and show it to the user, optionally at a line.")]
-    async fn open_file(&self, Parameters(args): Parameters<OpenFile>) -> ToolResult {
+    /// Dispatches one MCP `tools/call` invocation by tool name.
+    pub(super) fn call_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<ToolResult, (i64, String)> {
+        match name {
+            TOOL_OPEN_FILE => Ok(self.open_file(parse_args(arguments)?)),
+            TOOL_GET_OPEN_BUFFERS => Ok(self.get_open_buffers()),
+            TOOL_READ_BUFFER => Ok(self.read_buffer(parse_args(arguments)?)),
+            TOOL_GET_SELECTION => Ok(self.get_selection()),
+            TOOL_GET_DIAGNOSTICS => Ok(self.get_diagnostics(parse_args(arguments)?)),
+            TOOL_PROPOSE_EDIT => Ok(self.propose_edit(parse_args(arguments)?)),
+            TOOL_SHOW_MESSAGE => Ok(self.show_message(parse_args(arguments)?)),
+            _ => Err((INVALID_PARAMS, format!("unknown tool {name}"))),
+        }
+    }
+
+    fn open_file(&self, args: OpenFile) -> ToolResult {
         let path = self.resolve(&args.path)?;
         let params = OpenParams {
             path: path_string(&path),
@@ -38,17 +67,12 @@ impl Bridge {
         let opened: OpenResult = self
             .host
             .request(methods::EDITOR_OPEN, &params)
-            .await
             .map_err(|e| e.to_string())?;
         to_text(&json!({ "buffer": opened.buffer, "path": path }))
     }
 
-    #[tool(
-        description = "List the buffers open in Ruvi (path, filetype, version, unsaved \
-        changes), the active buffer, the cursor and the mode."
-    )]
-    async fn get_open_buffers(&self) -> ToolResult {
-        let state = self.state().await?;
+    fn get_open_buffers(&self) -> ToolResult {
+        let state = self.state()?;
         to_text(&json!({
             "active": state.active,
             "cursor": state.cursor,
@@ -57,12 +81,8 @@ impl Bridge {
         }))
     }
 
-    #[tool(
-        description = "Read the text of an open buffer as the user sees it, unsaved \
-        changes included, and its version. Use lines to read only part of it."
-    )]
-    async fn read_buffer(&self, Parameters(args): Parameters<ReadBuffer>) -> ToolResult {
-        let state = self.state().await?;
+    fn read_buffer(&self, args: ReadBuffer) -> ToolResult {
+        let state = self.state()?;
         let (buffer, path) = self.buffer_of(&state, args.path.as_deref())?;
         let lines = match (args.start_line, args.end_line) {
             (None, None) => None,
@@ -74,19 +94,14 @@ impl Bridge {
         let text: TextResult = self
             .host
             .request(methods::EDITOR_TEXT, &TextParams { buffer, lines })
-            .await
             .map_err(|e| e.to_string())?;
         to_text(
             &json!({ "buffer": buffer, "path": path, "version": text.version, "text": text.text }),
         )
     }
 
-    #[tool(
-        description = "The user's current selection in Ruvi: file, mode, range and text. \
-        selection is null when nothing is selected."
-    )]
-    async fn get_selection(&self) -> ToolResult {
-        let state = self.state().await?;
+    fn get_selection(&self) -> ToolResult {
+        let state = self.state()?;
         let path = state
             .buffers
             .iter()
@@ -108,7 +123,6 @@ impl Bridge {
                     lines,
                 },
             )
-            .await
             .map_err(|e| e.to_string())?;
         let selected = buffers::selected_text(&state.mode, start, end, &text.text);
         to_text(&json!({
@@ -118,29 +132,19 @@ impl Bridge {
         }))
     }
 
-    #[tool(
-        description = "Diagnostics (errors, warnings) from Ruvi's language servers, for one \
-        open buffer or for all of them."
-    )]
-    async fn get_diagnostics(&self, Parameters(args): Parameters<GetDiagnostics>) -> ToolResult {
+    fn get_diagnostics(&self, args: GetDiagnostics) -> ToolResult {
         let buffer = match args.path.as_deref() {
-            Some(raw) => Some(self.buffer_of(&self.state().await?, Some(raw))?.0),
+            Some(raw) => Some(self.buffer_of(&self.state()?, Some(raw))?.0),
             None => None,
         };
         let found: Value = self
             .host
             .request(methods::EDITOR_DIAGNOSTICS, &DiagnosticsParams { buffer })
-            .await
             .map_err(|e| e.to_string())?;
         to_text(&found)
     }
 
-    #[tool(
-        description = "Propose edits to one file. Ruvi shows them as a diff the user \
-        accepts or rejects hunk by hunk; nothing changes until they decide. Answers with the \
-        decision: accepted, partial or rejected, and what was applied."
-    )]
-    async fn propose_edit(&self, Parameters(args): Parameters<ProposeEdit>) -> ToolResult {
+    fn propose_edit(&self, args: ProposeEdit) -> ToolResult {
         let path = self.resolve(&args.path)?;
         let params = ReviewParams {
             title: args
@@ -156,18 +160,15 @@ impl Bridge {
         let proposed: ReviewProposed = self
             .host
             .request(methods::REVIEW_PROPOSE, &params)
-            .await
             .map_err(|e| e.to_string())?;
         let resolved = self
             .reviews
             .wait(proposed.review)
-            .await
             .ok_or("Ruvi stopped the bridge before the user decided")?;
         to_text(&resolved)
     }
 
-    #[tool(description = "Show a short message to the user on Ruvi's command line.")]
-    async fn show_message(&self, Parameters(args): Parameters<ShowMessage>) -> ToolResult {
+    fn show_message(&self, args: ShowMessage) -> ToolResult {
         let params = NotifyParams {
             message: args.message,
             level: args.level.unwrap_or_default().as_str().to_owned(),
@@ -175,21 +176,17 @@ impl Bridge {
         let _: Value = self
             .host
             .request(methods::UI_NOTIFY, &params)
-            .await
             .map_err(|e| e.to_string())?;
         Ok("shown".to_owned())
     }
-}
 
-impl Bridge {
     fn resolve(&self, raw: &str) -> Result<PathBuf, String> {
         buffers::resolve(self.session.root.as_deref(), &self.session.data_dir, raw)
     }
 
-    async fn state(&self) -> Result<EditorState, String> {
+    fn state(&self) -> Result<EditorState, String> {
         self.host
             .request(methods::EDITOR_STATE, &json!({}))
-            .await
             .map_err(|e| e.to_string())
     }
 
@@ -219,6 +216,6 @@ impl Bridge {
     }
 }
 
-fn path_string(path: &std::path::Path) -> String {
+fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }

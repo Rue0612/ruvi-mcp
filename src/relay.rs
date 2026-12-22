@@ -3,10 +3,11 @@
 //! between its own stdin/stdout and the bridge's socket.
 
 use std::env;
+use std::io;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-
-use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
+use std::thread;
 
 use crate::sockets;
 
@@ -24,33 +25,32 @@ const PLUGIN_DATA_SUBDIR: &str = "plugin-data";
 const DEFAULT_DATA_HOME: &str = ".local/share";
 
 /// Connects and relays until either side closes.
-pub async fn run(args: &[String]) -> Result<(), String> {
-    let stream = connect(args).await?;
-    let (mut from_bridge, mut to_bridge) = stream.into_split();
-    tokio::spawn(async move {
-        let mut stdin = tokio::io::stdin();
-        let _ = tokio::io::copy(&mut stdin, &mut to_bridge).await;
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut from_bridge = connect(args)?;
+    let mut to_bridge = from_bridge
+        .try_clone()
+        .map_err(|err| format!("cannot clone socket: {err}"))?;
+    thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let _ = io::copy(&mut stdin, &mut to_bridge);
         // The agent closed its side: let the bridge see the end of input.
-        let _ = to_bridge.shutdown().await;
+        let _ = to_bridge.shutdown(Shutdown::Write);
     });
-    let mut stdout = tokio::io::stdout();
-    tokio::io::copy(&mut from_bridge, &mut stdout)
-        .await
-        .map_err(|err| format!("relay failed: {err}"))?;
+    let mut stdout = io::stdout().lock();
+    io::copy(&mut from_bridge, &mut stdout).map_err(|err| format!("relay failed: {err}"))?;
     Ok(())
 }
 
-async fn connect(args: &[String]) -> Result<UnixStream, String> {
+fn connect(args: &[String]) -> Result<UnixStream, String> {
     if let Some(socket) = explicit_socket(args, env::var_os(SOCKET_ENV).map(PathBuf::from))? {
         return UnixStream::connect(&socket)
-            .await
             .map_err(|err| format!("cannot connect to {}: {err}", socket.display()));
     }
     let cwd = env::current_dir().map_err(|err| format!("no working directory: {err}"))?;
     let cwd = cwd.canonicalize().unwrap_or(cwd);
     let dir = data_dir()?.join(sockets::SOCKETS_DIR);
     for socket in sockets::candidates(&dir, &cwd) {
-        if let Ok(stream) = UnixStream::connect(&socket).await {
+        if let Ok(stream) = UnixStream::connect(&socket) {
             return Ok(stream);
         }
     }

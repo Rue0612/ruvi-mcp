@@ -1,12 +1,16 @@
 //! Which MCP clients may connect. The first connection of a client asks the
-//! user (allow once, always allow, deny); "always" is remembered by the name
-//! the client gives in its MCP `initialize`, in `<dataDir>/approved-clients.json`.
+//! user (allow once, always allow, deny); "always" is remembered in
+//! `<dataDir>/approved-clients.json` (schema v2), binding the client's declared
+//! name to its verified peer executable path and SHA-256 digest.
 //!
-//! The socket directory is owner-only, so every client already runs as the
-//! user; the question makes sure no agent connects without the user knowing.
+//! Legacy v1 name-only files are invalidated on load so clients must re-approve
+//! once with v2 binary binding. When the peer binary cannot be verified (for
+//! example, a deleted binary, a separate PID namespace, or non-Linux Unix),
+//! `"Always allow"` is disabled and the bridge falls back safely to
+//! `"Allow once"`.
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read as _};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -14,11 +18,17 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
+use crate::peer::PeerIdentity;
 use crate::protocol::{ConfirmChoice, ConfirmParams};
+use crate::sha256;
 use crate::sockets;
 
 /// File, inside the plugin's data directory, listing always-allowed clients.
 pub const APPROVALS_FILE: &str = "approved-clients.json";
+/// Current on-disk schema version of [`APPROVALS_FILE`].
+pub const APPROVALS_SCHEMA_VERSION: u32 = 2;
+/// Maximum bytes read from [`APPROVALS_FILE`] when loading approvals.
+const MAX_APPROVALS_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Choice ids of the approval question.
 pub const ALLOW_ONCE: &str = "once";
@@ -50,9 +60,44 @@ impl Answer {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Stored {
-    clients: Vec<String>,
+/// One schema-v2 entry binding a client name to its verified peer binary.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ApprovedClient {
+    /// Client name reported in MCP `initialize.clientInfo.name`.
+    pub client_name: String,
+    /// Canonical path of the connecting peer executable.
+    pub peer_exe_path: String,
+    /// Lowercase hex SHA-256 digest of the connecting peer executable.
+    pub peer_exe_sha256: String,
+}
+
+impl ApprovedClient {
+    fn from_peer(client_name: &str, identity: &PeerIdentity) -> Self {
+        Self {
+            client_name: client_name.to_owned(),
+            peer_exe_path: identity.exe_path.clone(),
+            peer_exe_sha256: identity.exe_sha256.clone(),
+        }
+    }
+
+    fn matches(&self, client_name: &str, identity: &PeerIdentity) -> bool {
+        self.client_name == client_name
+            && self.peer_exe_path == identity.exe_path
+            && self.peer_exe_sha256 == identity.exe_sha256
+    }
+
+    fn is_valid(&self) -> bool {
+        !self.client_name.is_empty()
+            && Path::new(&self.peer_exe_path).is_absolute()
+            && sha256::is_valid_hex_digest(&self.peer_exe_sha256)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredV2 {
+    version: u32,
+    #[serde(default)]
+    clients: Vec<ApprovedClient>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,10 +110,10 @@ struct FileStamp {
 #[derive(Clone, Debug)]
 struct CacheEntry {
     stamp: FileStamp,
-    clients: Vec<String>,
+    clients: Vec<ApprovedClient>,
 }
 
-/// The always-allowed clients, kept in a file and cached by file metadata.
+/// The always-allowed clients, kept in a v2 file and cached by file metadata.
 #[derive(Clone, Debug)]
 pub struct Approvals {
     file: PathBuf,
@@ -76,6 +121,7 @@ pub struct Approvals {
 }
 
 impl Approvals {
+    /// Creates an approvals store backed by `<data_dir>/approved-clients.json`.
     #[must_use]
     pub fn new(data_dir: &Path) -> Self {
         Self {
@@ -84,9 +130,10 @@ impl Approvals {
         }
     }
 
-    /// Whether `client` is always allowed. An unreadable file allows nobody.
+    /// Whether `(client_name, identity)` is always allowed in schema v2.
+    /// Legacy v1, corrupt, or unreadable files allow nobody.
     #[must_use]
-    pub fn is_always_allowed(&self, client: &str) -> bool {
+    pub fn is_always_allowed(&self, client_name: &str, identity: &PeerIdentity) -> bool {
         let mut cache = self.lock_cache();
         let Ok(stamp) = file_stamp(&self.file) else {
             *cache = None;
@@ -95,24 +142,40 @@ impl Approvals {
         if let Some(entry) = cache.as_ref()
             && entry.stamp == stamp
         {
-            return entry.clients.iter().any(|name| name == client);
+            return entry
+                .clients
+                .iter()
+                .any(|entry| entry.matches(client_name, identity));
         }
-        let clients = read_stored(&self.file).clients;
-        let allowed = clients.iter().any(|name| name == client);
+        let clients = read_stored_v2(&self.file);
+        let allowed = clients
+            .iter()
+            .any(|entry| entry.matches(client_name, identity));
         *cache = Some(CacheEntry { stamp, clients });
         allowed
     }
 
-    /// Remembers that `client` is always allowed, writing atomically with mode
-    /// `0600` and updating the in-memory cache.
-    pub fn allow_always(&self, client: &str) -> io::Result<()> {
+    /// Remembers that `(client_name, identity)` is always allowed, writing
+    /// schema v2 atomically with mode `0600` and updating the in-memory cache.
+    pub fn allow_always(&self, client_name: &str, identity: &PeerIdentity) -> io::Result<()> {
+        let candidate = ApprovedClient::from_peer(client_name, identity);
+        if !candidate.is_valid() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot persist unverified client identity",
+            ));
+        }
         let mut cache = self.lock_cache();
         let mut clients = self.load_locked(&mut cache);
-        if !clients.iter().any(|name| name == client) {
-            clients.push(client.to_owned());
+        if !clients
+            .iter()
+            .any(|entry| entry.matches(client_name, identity))
+        {
+            clients.push(candidate);
             clients.sort();
         }
-        let stored = Stored {
+        let stored = StoredV2 {
+            version: APPROVALS_SCHEMA_VERSION,
             clients: clients.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&stored)?;
@@ -123,7 +186,7 @@ impl Approvals {
         Ok(())
     }
 
-    fn load_locked(&self, cache: &mut Option<CacheEntry>) -> Vec<String> {
+    fn load_locked(&self, cache: &mut Option<CacheEntry>) -> Vec<ApprovedClient> {
         let Ok(stamp) = file_stamp(&self.file) else {
             *cache = None;
             return Vec::new();
@@ -133,7 +196,7 @@ impl Approvals {
         {
             return entry.clients.clone();
         }
-        let clients = read_stored(&self.file).clients;
+        let clients = read_stored_v2(&self.file);
         *cache = Some(CacheEntry {
             stamp,
             clients: clients.clone(),
@@ -155,11 +218,32 @@ fn file_stamp(path: &Path) -> io::Result<FileStamp> {
     })
 }
 
-fn read_stored(path: &Path) -> Stored {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+fn read_stored_v2(path: &Path) -> Vec<ApprovedClient> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_APPROVALS_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_APPROVALS_FILE_BYTES
+    {
+        return Vec::new();
+    }
+    let Ok(stored) = serde_json::from_slice::<StoredV2>(&bytes) else {
+        // Legacy v1 (`{"clients":["name"]}`) lacks `version` and object entries,
+        // so it cleanly invalidates to empty without crashing.
+        return Vec::new();
+    };
+    if stored.version != APPROVALS_SCHEMA_VERSION {
+        return Vec::new();
+    }
+    stored
+        .clients
+        .into_iter()
+        .filter(ApprovedClient::is_valid)
+        .collect()
 }
 
 /// Strips control, line-separator, and bidirectional override characters and
@@ -183,9 +267,10 @@ fn is_unsafe_display_char(ch: char) -> bool {
         )
 }
 
-/// The question shown in Ruvi for a new client.
+/// The question shown in Ruvi for a new client. When `identity` is `None`,
+/// `"Always allow"` is omitted so unverified peers can only be allowed once.
 #[must_use]
-pub fn question(client: &str, version: &str) -> ConfirmParams {
+pub fn question(client: &str, version: &str, identity: Option<&PeerIdentity>) -> ConfirmParams {
     let choice = |id: &str, label: &str, shortcut| ConfirmChoice {
         id: id.to_owned(),
         label: label.to_owned(),
@@ -203,17 +288,29 @@ pub fn question(client: &str, version: &str) -> ConfirmParams {
     } else {
         format!("{safe_client} {safe_version}")
     };
-    ConfirmParams {
-        title: "New MCP client".to_owned(),
-        message: format!(
+    let mut choices = vec![choice(ALLOW_ONCE, "Allow this time", 'o')];
+    let message = if identity.is_some() {
+        choices.push(choice(
+            ALLOW_ALWAYS,
+            &format!("Always allow {safe_client}"),
+            'a',
+        ));
+        format!(
             "{label} wants to connect to Ruvi. It could read your open buffers, \
              selection and diagnostics, open files, and propose edits for you to review."
-        ),
-        choices: vec![
-            choice(ALLOW_ONCE, "Allow this time", 'o'),
-            choice(ALLOW_ALWAYS, &format!("Always allow {safe_client}"), 'a'),
-            choice(DENY, "Deny", 'd'),
-        ],
+        )
+    } else {
+        format!(
+            "{label} wants to connect to Ruvi. It could read your open buffers, \
+             selection and diagnostics, open files, and propose edits for you to review. \
+             (Peer binary identity could not be verified, so Always allow is unavailable.)"
+        )
+    };
+    choices.push(choice(DENY, "Deny", 'd'));
+    ConfirmParams {
+        title: "New MCP client".to_owned(),
+        message,
+        choices,
         cancel_id: DENY.to_owned(),
     }
 }

@@ -131,7 +131,12 @@ fn propose_edit_answers_with_the_users_decision() {
     let mut ruvi = FakeRuvi::start();
     ruvi.initialize(&dirs.data, &dirs.root);
     wait_for_socket(&dirs.data.join("sockets"));
-    let mut agent = connect(&mut ruvi, &dirs, &dirs.root, "always");
+    let initial_choice = if cfg!(target_os = "linux") {
+        "always"
+    } else {
+        "once"
+    };
+    let mut agent = connect(&mut ruvi, &dirs, &dirs.root, initial_choice);
 
     let edit = json!({ "start": { "line": 0, "col": 3 }, "end": { "line": 0, "col": 7 }, "text": "start" });
     let id = agent.call(
@@ -156,11 +161,74 @@ fn propose_edit_answers_with_the_users_decision() {
     assert_eq!(decided["applied"][0]["acceptedHunks"], 1);
     agent.close();
 
-    // "always" was remembered: the next connection asks nothing.
+    // On Linux, "always" binds (client_name, peer_exe_path, peer_exe_sha256) in
+    // schema v2 so the next connection from the same binary asks nothing. On
+    // non-Linux Unix without `/proc/<pid>/exe`, the bridge fails safe to "once".
     let mut again = Agent::connect(&dirs.root, &dirs.xdg);
     let id = again.initialize_request();
-    assert!(again.response(id)["result"].is_object());
+    #[cfg(target_os = "linux")]
+    {
+        let stored: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dirs.data.join("approved-clients.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored["version"], 2);
+        assert_eq!(stored["clients"][0]["client_name"], "test-agent");
+        assert!(stored["clients"][0]["peer_exe_path"].is_string());
+        assert_eq!(
+            stored["clients"][0]["peer_exe_sha256"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        assert!(again.response(id)["result"].is_object());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let question = ruvi.expect_request("ui/confirm");
+        let choices = question["params"]["choices"].as_array().unwrap();
+        assert!(
+            !choices.iter().any(|c| c["id"] == "always"),
+            "non-Linux peers without verified exe identity must not offer Always allow"
+        );
+        ruvi.answer(&question, &json!({ "choice": "once" }));
+        assert!(again.response(id)["result"].is_object());
+    }
     again.close();
+    ruvi.stop();
+}
+
+#[test]
+fn v1_approvals_file_is_invalidated_and_reapproved_cleanly() {
+    let dirs = dirs();
+    let approvals_path = dirs.data.join("approved-clients.json");
+    std::fs::write(&approvals_path, r#"{"clients":["test-agent"]}"#).unwrap();
+
+    let mut ruvi = FakeRuvi::start();
+    ruvi.initialize(&dirs.data, &dirs.root);
+    wait_for_socket(&dirs.data.join("sockets"));
+
+    // Even though "test-agent" was listed in v1, the bridge must still ask.
+    let mut agent = Agent::connect(&dirs.root, &dirs.xdg);
+    let id = agent.initialize_request();
+    let question = ruvi.expect_request("ui/confirm");
+    let choice = if cfg!(target_os = "linux") {
+        "always"
+    } else {
+        "once"
+    };
+    ruvi.answer(&question, &json!({ "choice": choice }));
+    assert!(agent.response(id)["result"].is_object());
+    agent.close();
+
+    #[cfg(target_os = "linux")]
+    {
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&approvals_path).unwrap()).unwrap();
+        assert_eq!(stored["version"], 2);
+        assert_eq!(stored["clients"][0]["client_name"], "test-agent");
+    }
     ruvi.stop();
 }
 

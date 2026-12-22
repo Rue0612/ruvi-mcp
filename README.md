@@ -16,9 +16,9 @@ A [Ruvi](https://github.com/Rue0612/ruvi) plugin that lets **MCP agents**, such 
 ## Why ruvi-mcp?
 
 - **You stay in charge:** agents never write to your files. Every edit opens in Ruvi's review view, hunk by hunk, and nothing changes until you accept.
-- **Ruvi asks first:** a new agent gets in only after you allow it, once or always.
+- **Ruvi asks first:** a new agent gets in only after you allow it, once or always (bound to its verified executable on Linux).
 - **Sandboxed like every Ruvi plugin:** it runs out of process under Ruvi's Bubblewrap + Landlock sandbox, with only the capabilities you grant in `allow`.
-- **Nothing to build:** Ruvi installs a prebuilt executable from the GitHub release and checks its SHA-256 against `packages.lock` ([decision 0014](https://github.com/Rue0612/ruvi/blob/main/docs/decisions/0014-plugins-ship-prebuilt-executables.md)).
+- **Lean pure-`std` binary:** implements the 7-tool JSON-RPC 2.0 MCP server directly on `std` threads and Unix sockets without `rmcp` or `tokio`, and ships a small prebuilt executable verified by SHA-256 against `packages.lock` ([decision 0014](https://github.com/Rue0612/ruvi/blob/main/docs/decisions/0014-plugins-ship-prebuilt-executables.md)).
 
 It follows Ruvi's [decision 0007](https://github.com/Rue0612/ruvi/blob/main/docs/decisions/0007-ai-bridge-mcp-plugin.md): the plugin listens on a local socket, a small relay (`ruvi-mcp connect`) joins an agent to it, and Ruvi asks you before a new agent gets in.
 
@@ -53,8 +53,8 @@ it the same way.
    ```
 
 3. Start the agent inside your project. The first time it connects, Ruvi asks
-   whether to let it in: **once**, **always** (remembered by the agent's name)
-   or **no**.
+   whether to let it in: **Allow this time**, **Always allow** (when the peer
+   executable identity can be verified on Linux), or **Deny**.
 
 The relay finds the right Ruvi by the directory the agent runs in: it picks
 the instance whose project contains that directory, the deepest one first,
@@ -79,15 +79,73 @@ plugin API. `propose_edit` waits for your decision and returns it
 
 ## Security
 
-- Agents never write to your files directly: every edit goes through Ruvi's
-  review, where you accept or reject each change. There is no tool that runs
-  commands.
-- The socket lives in the plugin's data directory
-  (`~/.local/share/ruvi/plugin-data/ruvi-mcp/sockets/`, mode `0700`), so only
-  your user can reach it, and Ruvi still asks before each new agent.
-- Agents you allowed with **always** are kept in
-  `~/.local/share/ruvi/plugin-data/ruvi-mcp/approved-clients.json`. Delete a
-  name from it (or the file) to be asked again.
+- **Review-only edits:** agents never write to your files directly. Every edit
+  goes through Ruvi's review view, where you accept or reject each hunk. There
+  is no tool that runs commands.
+- **Path confinement:** all file paths passed to `open_file`, `read_buffer`,
+  `get_diagnostics`, and `propose_edit` are resolved component-by-component
+  (including dangling symlinks), confined to the active project root, and
+  explicitly denied access to the plugin's own `data_dir` (`approved-clients.json`
+  and `sockets/`).
+- **Local socket hardening:** sockets live in
+  `~/.local/share/ruvi/plugin-data/ruvi-mcp/sockets/` (real directory, mode
+  `0700`), each socket and metadata file is mode `0600` (written atomically),
+  concurrent client sessions are capped at `16`, and Linux verifies same-UID
+  credentials via `SO_PEERCRED` (`rustix`, `#![forbid(unsafe_code)]`).
+- **Sanitized prompts and bounded framing:** `ui/confirm` strips control and
+  bidirectional override characters and truncates untrusted client strings;
+  both plugin `Content-Length` framing and NDJSON MCP frames enforce strict
+  size limits.
+- **Schema v2 approvals (`approved-clients.json`):** agents allowed with
+  **Always allow** are persisted in
+  `~/.local/share/ruvi/plugin-data/ruvi-mcp/approved-clients.json` (mode
+  `0600`, atomic write, cached in memory by `(mtime, len, ino)`):
+
+  ```json
+  {
+    "version": 2,
+    "clients": [
+      {
+        "client_name": "claude-code",
+        "peer_exe_path": "/path/to/executable",
+        "peer_exe_sha256": "<64 lowercase hex chars>"
+      }
+    ]
+  }
+  ```
+
+  - On Linux, `ruvi-mcp` resolves `/proc/<pid>/exe` from `SO_PEERCRED`, verifies
+    the open inode matches the path (rejecting `(deleted)` or unreadable
+    binaries), and computes its SHA-256 using an in-house FIPS 180-4 hasher.
+  - Note that when an agent connects through `ruvi-mcp connect`, the direct
+    Unix socket peer is the `ruvi-mcp` relay executable; direct socket clients
+    are bound to their own executable.
+  - When peer binary identity cannot be verified — including deleted/unreadable
+    binaries, cross-PID-namespace sandboxes, and non-Linux platforms (macOS,
+    which has no `/proc/<pid>/exe`) — **Always allow** is disabled and the
+    bridge fails safe to **Allow this time** (never falling back to name-only
+    persistence).
+  - **Migration from v1:** older v1 name-only `approved-clients.json` files are
+    cleanly invalidated on load without failing, so clients re-approve once
+    with v2 binary binding; delete an entry or the file to be asked again.
+
+## Architecture & Binary Economy
+
+See [docs/decisions/0001-std-mcp-server-and-v2-approvals.md](./docs/decisions/0001-std-mcp-server-and-v2-approvals.md)
+for the local architectural decisions:
+
+- **Pure-`std` JSON-RPC 2.0 MCP server:** replaces `rmcp` and `tokio` with a
+  synchronous `std::os::unix::net` + `std::thread` + bounded `mpsc::sync_channel`
+  server implementing `initialize`, `notifications/initialized`, `ping`,
+  `tools/list` (static JSON schemas for all 7 tools), and `tools/call`.
+- **Minimal dependencies:** only `serde`, `serde_json`, and Unix-only `rustix`
+  (`default-features = false, features = ["std", "net", "process"]`) at runtime
+  (plus `tempfile` for tests).
+- **Release profile:** `[profile.release]` enables `lto = "fat"`,
+  `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`, and
+  `opt-level = "z"`. Because `ruvi-mcp` has zero production `Drop`
+  implementations (stale sockets are cleaned on bind), `panic = "abort"` is
+  safe and avoids unwinding tables in the shipped plugin binary.
 
 ## Platforms
 
@@ -104,6 +162,7 @@ it; `:Mcp` then says it cannot listen.
 ```sh
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked --document-private-items
 cargo test --locked
 cargo deny --locked check
 ```

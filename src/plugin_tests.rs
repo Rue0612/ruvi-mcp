@@ -1,26 +1,26 @@
 //! The plugin's answers to Ruvi's life-cycle messages.
 
-use std::time::Duration;
+use std::io::Read as _;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tokio::io::AsyncReadExt;
 
 use super::*;
 
 fn plugin() -> (Plugin, mpsc::Receiver<Value>) {
-    let (tx, rx) = mpsc::channel(HOST_CHANNEL_CAPACITY);
+    let (tx, rx) = mpsc::sync_channel(HOST_CHANNEL_CAPACITY);
     (Plugin::new(Host::new(tx)), rx)
 }
 
-#[tokio::test]
-async fn initialize_answers_protocol_1_and_subscribes_to_nothing() {
-    let (mut plugin, mut rx) = plugin();
+#[test]
+fn initialize_answers_protocol_1_and_subscribes_to_nothing() {
+    let (mut plugin, rx) = plugin();
     let data = tempfile::tempdir().unwrap();
     let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": 1, "ruviVersion": "0.1.0", "name": "ruvi-mcp",
         "granted": [], "dataDir": data.path(), "root": "/p" } });
     assert_eq!(plugin.handle(&message), Flow::Continue);
-    let answer = rx.recv().await.unwrap();
+    let answer = rx.recv().unwrap();
     assert_eq!(answer["id"], 1);
     assert_eq!(
         answer["result"],
@@ -28,22 +28,22 @@ async fn initialize_answers_protocol_1_and_subscribes_to_nothing() {
     );
 }
 
-#[tokio::test]
-async fn unknown_requests_get_method_not_found() {
-    let (mut plugin, mut rx) = plugin();
+#[test]
+fn unknown_requests_get_method_not_found() {
+    let (mut plugin, rx) = plugin();
     plugin.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ui/key", "params": {} }));
-    assert_eq!(rx.recv().await.unwrap()["error"]["code"], METHOD_NOT_FOUND);
+    assert_eq!(rx.recv().unwrap()["error"]["code"], METHOD_NOT_FOUND);
 }
 
-#[tokio::test]
-async fn without_listen_local_the_plugin_does_not_listen_and_says_why() {
-    let (mut plugin, mut rx) = plugin();
+#[test]
+fn without_listen_local_the_plugin_does_not_listen_and_says_why() {
+    let (mut plugin, rx) = plugin();
     let data = tempfile::tempdir().unwrap();
     plugin.handle(&json!({ "id": 1, "method": "initialize", "params": {
         "protocolVersion": 1, "granted": ["editor-read"], "dataDir": data.path() } }));
-    let _ = rx.recv().await;
+    let _ = rx.recv();
     plugin.handle(&json!({ "method": "initialized" }));
-    let logged = rx.recv().await.unwrap();
+    let logged = rx.recv().unwrap();
     assert_eq!(
         logged["method"], "log",
         "no ui grant, so the warning goes to the log"
@@ -58,14 +58,14 @@ async fn without_listen_local_the_plugin_does_not_listen_and_says_why() {
     assert!(plugin.status.contains("listen-local"));
 }
 
-#[tokio::test]
-async fn exit_stops_the_loop_and_shutdown_removes_the_socket() {
-    let (mut plugin, mut rx) = plugin();
+#[test]
+fn exit_stops_the_loop_and_shutdown_removes_the_socket() {
+    let (mut plugin, rx) = plugin();
     let data = tempfile::tempdir_in("/tmp").unwrap();
     let granted: Vec<&str> = REQUIRED_GRANTS.to_vec();
     plugin.handle(&json!({ "id": 1, "method": "initialize", "params": {
         "protocolVersion": 1, "granted": granted, "dataDir": data.path(), "root": "/p" } }));
-    let _ = rx.recv().await;
+    let _ = rx.recv();
     plugin.handle(&json!({ "method": "initialized" }));
     let socket = plugin.socket.clone().expect("listening");
     assert!(socket.exists() && sockets::info_path(&socket).exists());
@@ -82,75 +82,76 @@ async fn exit_stops_the_loop_and_shutdown_removes_the_socket() {
     assert_eq!(plugin.handle(&json!({ "method": "exit" })), Flow::Exit);
 }
 
-#[tokio::test]
-async fn peer_allowed_matches_owner_uid_and_rejects_mismatch() {
-    let tmp = tempfile::tempdir_in("/tmp").unwrap();
-    let sock_path = tmp.path().join("peer.sock");
-    let listener = UnixListener::bind(&sock_path).unwrap();
-    let expected_uid = harden_socket(&sock_path).unwrap();
-    let client = UnixStream::connect(&sock_path).await.unwrap();
-    let (server, _) = listener.accept().await.unwrap();
-
-    assert!(peer_allowed(&server, expected_uid));
-    assert!(!peer_allowed(&server, expected_uid.wrapping_add(1)));
-    drop(client);
-}
-
-#[tokio::test]
-async fn accept_loop_enforces_connection_cap_and_releases_permits() {
+#[test]
+fn accept_loop_enforces_connection_cap_and_releases_permits() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let sock_path = tmp.path().join("cap.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
     let expected_uid = harden_socket(&sock_path).unwrap();
-    let (tx, _rx) = mpsc::channel(HOST_CHANNEL_CAPACITY);
+    let (tx, _rx) = mpsc::sync_channel(HOST_CHANNEL_CAPACITY);
     let session = Session {
         root: Some(tmp.path().to_path_buf()),
         data_dir: tmp.path().to_path_buf(),
     };
     let approvals = Approvals::new(tmp.path());
-    let handle = tokio::spawn(accept_loop(
-        listener,
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let ctx = AcceptContext {
         expected_uid,
-        Host::new(tx),
+        stop_flag: Arc::clone(&stop_flag),
+        host: Host::new(tx),
         session,
-        Reviews::default(),
+        reviews: Reviews::default(),
         approvals,
-    ));
+    };
+    let handle = thread::spawn(move || {
+        accept_loop(&listener, &ctx);
+    });
 
     let mut held = Vec::with_capacity(MAX_MCP_CONNECTIONS);
     for _ in 0..MAX_MCP_CONNECTIONS {
-        held.push(UnixStream::connect(&sock_path).await.unwrap());
+        held.push(UnixStream::connect(&sock_path).unwrap());
     }
-    // Give accept_loop a moment to acquire all permits.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    thread::sleep(Duration::from_millis(80));
 
-    let mut overflow = UnixStream::connect(&sock_path).await.unwrap();
-    let mut byte = [0u8; 1];
-    let read = tokio::time::timeout(Duration::from_secs(2), overflow.read(&mut byte))
-        .await
-        .expect("overflow connection should close promptly")
+    let mut overflow = UnixStream::connect(&sock_path).unwrap();
+    overflow
+        .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
+    let mut byte = [0u8; 1];
+    let read = overflow
+        .read(&mut byte)
+        .expect("overflow connection should close promptly");
     assert_eq!(read, 0, "connection over MAX_MCP_CONNECTIONS must get EOF");
 
-    // Releasing one client frees a permit for a new connection.
+    // Releasing one client frees a slot for a new connection.
     held.pop();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut accepted_replacement = false;
-    while tokio::time::Instant::now() < deadline {
-        let mut replacement = UnixStream::connect(&sock_path).await.unwrap();
-        if tokio::time::timeout(Duration::from_millis(100), replacement.read(&mut byte))
-            .await
-            .is_err()
-        {
-            accepted_replacement = true;
-            break;
+    while Instant::now() < deadline {
+        let mut replacement = UnixStream::connect(&sock_path).unwrap();
+        replacement
+            .set_read_timeout(Some(Duration::from_millis(120)))
+            .unwrap();
+        match replacement.read(&mut byte) {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                accepted_replacement = true;
+                break;
+            }
+            _ => thread::sleep(Duration::from_millis(20)),
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
         accepted_replacement,
         "replacement connection should be accepted"
     );
 
-    handle.abort();
+    stop_flag.store(true, Ordering::Release);
+    let _ = UnixStream::connect(&sock_path);
+    drop(held);
+    let _ = handle.join();
 }

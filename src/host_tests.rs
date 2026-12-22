@@ -1,36 +1,38 @@
 //! Request/answer matching between the plugin and Ruvi.
 
+use std::thread;
+
 use serde_json::json;
 
 use super::*;
 
 const TEST_CHANNEL_CAPACITY: usize = 16;
 
-#[tokio::test]
-async fn request_gets_the_answer_with_its_id() {
-    let (tx, mut rx) = mpsc::channel(TEST_CHANNEL_CAPACITY);
+#[test]
+fn request_gets_the_answer_with_its_id() {
+    let (tx, rx) = mpsc::sync_channel(TEST_CHANNEL_CAPACITY);
     let host = Host::new(tx);
-    let call = tokio::spawn({
+    let call = thread::spawn({
         let host = host.clone();
-        async move { host.request::<_, Value>("editor/state", &json!({})).await }
+        move || host.request::<_, Value>("editor/state", &json!({}))
     });
-    let sent = rx.recv().await.unwrap();
+    let sent = rx.recv().unwrap();
     assert_eq!(sent["method"], "editor/state");
     host.complete(&json!({ "jsonrpc": "2.0", "id": sent["id"], "result": { "ok": true } }));
-    assert_eq!(call.await.unwrap(), Ok(json!({ "ok": true })));
+    assert_eq!(call.join().unwrap(), Ok(json!({ "ok": true })));
 }
 
-#[tokio::test]
-async fn ruvi_error_is_passed_on_with_its_code() {
-    let (tx, mut rx) = mpsc::channel(TEST_CHANNEL_CAPACITY);
+#[test]
+fn ruvi_error_is_passed_on_with_its_code() {
+    let (tx, rx) = mpsc::sync_channel(TEST_CHANNEL_CAPACITY);
     let host = Host::new(tx);
-    let call = tokio::spawn({
+    let call = thread::spawn({
         let host = host.clone();
-        async move { host.request::<_, Value>("review/propose", &json!({})).await }
+        move || host.request::<_, Value>("review/propose", &json!({}))
     });
-    let sent = rx.recv().await.unwrap();
+    let sent = rx.recv().unwrap();
     host.complete(&json!({ "id": sent["id"], "error": { "code": -32010, "message": "denied" } }));
-    let err = call.await.unwrap().unwrap_err();
+    let err = call.join().unwrap().unwrap_err();
     assert_eq!(
         err,
         HostError {
@@ -40,21 +42,20 @@ async fn ruvi_error_is_passed_on_with_its_code() {
     );
 }
 
-#[tokio::test]
-async fn request_fails_when_ruvi_is_gone() {
-    let (tx, rx) = mpsc::channel(TEST_CHANNEL_CAPACITY);
+#[test]
+fn request_fails_when_ruvi_is_gone() {
+    let (tx, rx) = mpsc::sync_channel(TEST_CHANNEL_CAPACITY);
     drop(rx);
     let host = Host::new(tx);
     let err = host
         .request::<_, Value>("editor/state", &json!({}))
-        .await
         .unwrap_err();
     assert!(err.message.contains("gone"), "{err}");
 }
 
 #[test]
 fn respond_carries_the_error_code() {
-    let (tx, mut rx) = mpsc::channel(TEST_CHANNEL_CAPACITY);
+    let (tx, rx) = mpsc::sync_channel(TEST_CHANNEL_CAPACITY);
     let host = Host::new(tx);
     host.respond(
         &json!(7),
@@ -68,15 +69,15 @@ fn respond_carries_the_error_code() {
     assert_eq!(sent["error"]["code"], -32601);
 }
 
-#[tokio::test]
-async fn close_queues_null_sentinel_on_bounded_channel() {
-    let (tx, mut rx) = mpsc::channel(1);
+#[test]
+fn close_queues_null_sentinel_on_bounded_channel() {
+    let (tx, rx) = mpsc::sync_channel(1);
     let host = Host::new(tx);
     host.notify("log", &json!({ "message": "hi" }));
     // Overflowing the 1-slot channel does not block or panic.
     host.notify("log", &json!({ "message": "dropped" }));
-    let first = rx.recv().await.unwrap();
+    let first = rx.recv().unwrap();
     assert_eq!(first["params"]["message"], "hi");
-    host.close().await;
-    assert_eq!(rx.recv().await.unwrap(), Value::Null);
+    host.close();
+    assert_eq!(rx.recv().unwrap(), Value::Null);
 }
