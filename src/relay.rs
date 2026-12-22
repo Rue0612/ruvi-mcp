@@ -3,7 +3,7 @@
 //! between its own stdin/stdout and the bridge's socket.
 
 use std::env;
-use std::io;
+use std::io::{self, Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,8 @@ const RUVI_DATA_SUBDIR: &str = "ruvi";
 const PLUGIN_DATA_SUBDIR: &str = "plugin-data";
 /// XDG data home when `$XDG_DATA_HOME` is unset, below `$HOME`.
 const DEFAULT_DATA_HOME: &str = ".local/share";
+/// Buffer size used when relaying bytes between agent stdio and the Unix socket.
+const RELAY_BUF_LEN: usize = 8 * 1024;
 
 /// Connects and relays until either side closes.
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -32,13 +34,30 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .map_err(|err| format!("cannot clone socket: {err}"))?;
     thread::spawn(move || {
         let mut stdin = io::stdin().lock();
-        let _ = io::copy(&mut stdin, &mut to_bridge);
+        let _ = relay_stream(&mut stdin, &mut to_bridge);
         // The agent closed its side: let the bridge see the end of input.
         let _ = to_bridge.shutdown(Shutdown::Write);
     });
     let mut stdout = io::stdout().lock();
-    io::copy(&mut from_bridge, &mut stdout).map_err(|err| format!("relay failed: {err}"))?;
+    relay_stream(&mut from_bridge, &mut stdout).map_err(|err| format!("relay failed: {err}"))?;
     Ok(())
+}
+
+/// Copies bytes from `reader` to `writer`, flushing every chunk immediately
+/// so interactive JSON-RPC frames are never stalled by buffered stdio or
+/// Linux `io::copy` kernel-copy specializations.
+fn relay_stream<R: io::Read, W: io::Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
+    let mut buf = [0u8; RELAY_BUF_LEN];
+    loop {
+        let read = match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        writer.write_all(&buf[..read])?;
+        writer.flush()?;
+    }
 }
 
 fn connect(args: &[String]) -> Result<UnixStream, String> {

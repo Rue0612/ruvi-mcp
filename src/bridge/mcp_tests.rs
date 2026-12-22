@@ -53,7 +53,7 @@ fn tools_list_exposes_all_seven_tools_with_object_schemas() {
         ]
     );
     for tool in tools {
-        assert!(!tool["description"].as_str().unwrap().is_empty());
+        assert_ne!(tool["description"].as_str().unwrap(), "");
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert!(tool["inputSchema"]["properties"].is_object());
     }

@@ -348,11 +348,21 @@ fn accept_loop(listener: &UnixListener, ctx: &AcceptContext) {
 }
 
 fn try_acquire_connection(active: &AtomicUsize, limit: usize) -> bool {
-    active
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            (current < limit).then_some(current + 1)
-        })
-        .is_ok()
+    let mut current = active.load(Ordering::Acquire);
+    loop {
+        if current >= limit {
+            return false;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -42,3 +42,31 @@ fn data_dir_follows_xdg_then_home() {
     );
     assert_eq!(plugin_data_dir(None, None), None);
 }
+
+#[test]
+fn relay_stream_flushes_frames_immediately_and_stops_on_eof() {
+    use std::io::BufRead as _;
+    use std::time::Duration;
+
+    let (mut src_write, mut src_read) = UnixStream::pair().unwrap();
+    let (dst_read, mut dst_write) = UnixStream::pair().unwrap();
+    dst_read
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    let relay = thread::spawn(move || relay_stream(&mut src_read, &mut dst_write));
+    writeln!(
+        src_write,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}"
+    )
+    .unwrap();
+    src_write.flush().unwrap();
+
+    let mut line = String::new();
+    let mut reader = io::BufReader::new(dst_read);
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+
+    drop(src_write);
+    relay.join().unwrap().unwrap();
+}
