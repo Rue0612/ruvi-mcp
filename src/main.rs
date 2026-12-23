@@ -12,6 +12,7 @@ mod bridge;
 mod buffers;
 mod framing;
 mod host;
+mod peer;
 mod plugin;
 mod protocol;
 mod relay;
@@ -32,8 +33,8 @@ Usage:
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
-        None => block_on(async { plugin::run().await.map_err(|err| err.to_string()) }),
-        Some("connect") => block_on(relay::run(&args[1..])),
+        None => run_result(plugin::run().map_err(|err| err.to_string())),
+        Some("connect") => run_result(relay::run(&args[1..])),
         Some("--version" | "-V") => {
             println!("ruvi-mcp {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -51,20 +52,8 @@ fn main() -> ExitCode {
     std::process::exit(i32::from(code != ExitCode::SUCCESS));
 }
 
-fn block_on(work: impl Future<Output = Result<(), String>>) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        // rmcp bounds its close-time flush with a timer.
-        .enable_time()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(err) => {
-            eprintln!("ruvi-mcp: cannot start: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match runtime.block_on(work) {
+fn run_result(outcome: Result<(), String>) -> ExitCode {
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("ruvi-mcp: {err}");

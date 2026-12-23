@@ -4,14 +4,16 @@
 //! an early result is kept until it is asked for.
 
 use std::collections::HashMap;
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-
-use tokio::sync::oneshot;
 
 use crate::protocol::ReviewResolved;
 
+/// Single-slot capacity for a review resolution notification.
+const REVIEW_CHANNEL_CAPACITY: usize = 1;
+
 enum Slot {
-    Waiting(oneshot::Sender<ReviewResolved>),
+    Waiting(SyncSender<ReviewResolved>),
     Done(ReviewResolved),
 }
 
@@ -38,17 +40,23 @@ impl Reviews {
 
     /// Waits for the user's decision on `review`. `None` when the plugin
     /// stops first.
-    pub async fn wait(&self, review: u64) -> Option<ReviewResolved> {
+    #[must_use]
+    pub fn wait(&self, review: u64) -> Option<ReviewResolved> {
         let rx = {
             let mut slots = self.lock();
             if let Some(Slot::Done(resolved)) = slots.remove(&review) {
                 return Some(resolved);
             }
-            let (tx, rx) = oneshot::channel();
+            let (tx, rx) = mpsc::sync_channel(REVIEW_CHANNEL_CAPACITY);
             slots.insert(review, Slot::Waiting(tx));
             rx
         };
-        rx.await.ok()
+        rx.recv().ok()
+    }
+
+    /// Wakes all blocked review waiters with `None` when the plugin stops.
+    pub fn cancel_all(&self) {
+        self.lock().clear();
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<u64, Slot>> {

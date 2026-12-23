@@ -1,13 +1,11 @@
-//! Tool arguments, as the agent sends them. Their doc comments become the
-//! JSON Schema descriptions the agent reads.
+//! Tool arguments, as the agent sends them.
 
-use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 
 use crate::protocol::TextEdit;
 
 /// Arguments of `open_file`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize)]
 pub struct OpenFile {
     /// File to open: relative to the project root, or absolute inside it.
     pub path: String,
@@ -20,7 +18,7 @@ pub struct OpenFile {
 }
 
 /// Arguments of `read_buffer`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize)]
 pub struct ReadBuffer {
     /// File of an open buffer: relative to the project root, or absolute.
     /// Leave out to read the active buffer.
@@ -35,7 +33,7 @@ pub struct ReadBuffer {
 }
 
 /// Arguments of `get_diagnostics`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize)]
 pub struct GetDiagnostics {
     /// File of an open buffer. Leave out for every open buffer.
     #[serde(default)]
@@ -43,7 +41,7 @@ pub struct GetDiagnostics {
 }
 
 /// Arguments of `propose_edit`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize)]
 pub struct ProposeEdit {
     /// File to change: relative to the project root, or absolute inside it.
     pub path: String,
@@ -64,7 +62,7 @@ pub struct ProposeEdit {
 }
 
 /// Arguments of `show_message`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize)]
 pub struct ShowMessage {
     /// Text shown on Ruvi's command line.
     pub message: String,
@@ -74,7 +72,7 @@ pub struct ShowMessage {
 }
 
 /// How a message is shown.
-#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
     #[default]
@@ -85,7 +83,7 @@ pub enum Level {
 
 impl Level {
     #[must_use]
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Info => "info",
             Self::Warn => "warn",

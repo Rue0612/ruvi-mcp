@@ -1,21 +1,23 @@
 //! Calls from the plugin to Ruvi: requests that wait for Ruvi's answer, and
-//! notifications. Messages go out through one writer task; answers come back
+//! notifications. Messages go out through one writer thread; answers come back
 //! through [`Host::complete`], called by the stdin reader.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
 
 /// JSON-RPC version string.
 const JSONRPC: &str = "2.0";
 /// Error code used when Ruvi's answer cannot be read; JSON-RPC "internal error".
 const INTERNAL_ERROR: i64 = -32603;
+/// Single-slot capacity for a one-shot request/response channel.
+const ONESHOT_CAPACITY: usize = 1;
 
 /// An error answered by Ruvi, or a failure to reach it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,10 +43,10 @@ impl fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
-type Waiter = oneshot::Sender<Result<Value, HostError>>;
+type Waiter = SyncSender<Result<Value, HostError>>;
 
 struct Inner {
-    out: mpsc::Sender<Value>,
+    out: SyncSender<Value>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, Waiter>>,
 }
@@ -57,9 +59,9 @@ pub struct Host {
 
 impl Host {
     /// A host whose outgoing messages go to `out` (written to stdout by the
-    /// writer task).
+    /// writer thread).
     #[must_use]
-    pub fn new(out: mpsc::Sender<Value>) -> Self {
+    pub fn new(out: SyncSender<Value>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 out,
@@ -72,21 +74,21 @@ impl Host {
     /// Sends a request and waits for Ruvi's answer. Requests that wait for
     /// the user (a question, a review) have no timeout: Ruvi answers when the
     /// user does, or the plugin stops.
-    pub async fn request<P: Serialize, R: DeserializeOwned>(
+    pub fn request<P: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,
         params: &P,
     ) -> Result<R, HostError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = mpsc::sync_channel(ONESHOT_CAPACITY);
         self.lock_pending().insert(id, tx);
         let message = json!({ "jsonrpc": JSONRPC, "id": id, "method": method, "params": params });
-        if self.inner.out.send(message).await.is_err() {
+        if self.inner.out.send(message).is_err() {
             self.lock_pending().remove(&id);
             return Err(HostError::internal("Ruvi is gone"));
         }
         let value = rx
-            .await
+            .recv()
             .map_err(|_| HostError::internal("Ruvi is gone"))??;
         serde_json::from_value(value)
             .map_err(|err| HostError::internal(format!("bad answer to {method}: {err}")))
@@ -97,7 +99,7 @@ impl Host {
         let message = json!({ "jsonrpc": JSONRPC, "method": method, "params": params });
         // A closed channel means the plugin is stopping; a full bounded queue
         // drops the notification instead of blocking the stdin reader loop.
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.inner.out.try_send(message) {
+        if let Err(TrySendError::Full(_)) = self.inner.out.try_send(message) {
             eprintln!("ruvi-mcp: outgoing queue full, dropping {method} notification");
         }
     }
@@ -112,14 +114,16 @@ impl Host {
                 "error": { "code": err.code, "message": err.message },
             }),
         };
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.inner.out.try_send(message) {
+        if let Err(TrySendError::Full(_)) = self.inner.out.try_send(message) {
             eprintln!("ruvi-mcp: outgoing queue full, dropping response for {id}");
         }
     }
 
-    /// Asks the writer to stop after the messages already queued.
-    pub async fn close(&self) {
-        let _ = self.inner.out.send(Value::Null).await;
+    /// Wakes any blocked request waiters and asks the writer thread to stop
+    /// after messages already queued.
+    pub fn close(&self) {
+        self.lock_pending().clear();
+        let _ = self.inner.out.send(Value::Null);
     }
 
     /// Hands Ruvi's answer to the request that waits for it. Unknown ids are
@@ -148,12 +152,12 @@ impl Host {
         let _ = waiter.send(result);
     }
 
-    fn lock_pending(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Waiter>> {
+    fn lock_pending(&self) -> MutexGuard<'_, HashMap<u64, Waiter>> {
         // A panic while holding the lock leaves the map usable.
         self.inner
             .pending
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 

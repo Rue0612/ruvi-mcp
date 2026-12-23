@@ -15,7 +15,7 @@ Lets any **MCP agent**, like Claude Code, work with [Ruvi](https://github.com/Ru
 
 - **You have the last word.** Every edit opens as a review in Ruvi, change by change. Nothing is written until you accept.
 - **It sees what you see.** Open files with unsaved changes, your selection, and the errors from your language servers.
-- **Nobody connects without asking.** Ruvi asks about each new agent.
+- **Nobody connects without asking.** Ruvi asks every time an agent connects.
 - **It can't run commands,** and it only opens and edits files inside your project.
 - **Sandboxed on Linux,** like every Ruvi plugin.
 
@@ -43,7 +43,7 @@ Releases have binaries for Linux and macOS, x86_64 and aarch64. On Windows, use 
    claude mcp add ruvi -- ~/.local/share/ruvi/plugins/ruvi-mcp/source/target/release/ruvi-mcp connect
    ```
 
-3. Start the agent inside your project. Ruvi asks: allow this time, always allow, or deny.
+3. Start the agent inside your project. Ruvi asks: allow this time, or deny.
 
 The agent connects to the Ruvi that has its directory open. To choose another, use `--socket <path>` or `RUVI_MCP_SOCKET`.
 
@@ -63,8 +63,8 @@ Lines and columns start at 0, and columns count characters.
 
 ## Security
 
-- The socket is private to your user, in `~/.local/share/ruvi/plugin-data/ruvi-mcp/sockets/`.
-- "Always allow" remembers the **name** the agent gives, and another program could use the same name. To be asked again, delete it from `approved-clients.json` in `~/.local/share/ruvi/plugin-data/ruvi-mcp/`.
+- The socket is private to your user, in `~/.local/share/ruvi/plugin-data/ruvi-mcp/sockets/`, and the plugin checks the user of each connection.
+- No agent is remembered, because another program could give the same name. Approvals saved by 0.1.0 in `approved-clients.json` no longer count, and you can delete the file.
 - If `:Mcp` can't listen, your `$XDG_DATA_HOME` may be too long: a socket path fits 108 bytes on Linux and 104 on macOS.
 
 ## Development

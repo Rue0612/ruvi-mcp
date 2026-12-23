@@ -9,10 +9,13 @@ repository = "https://github.com/Rue0612/ruvi-mcp"
 publish = false
 
 [dependencies]
-rmcp = { version = "3.13", default-features = false, features = ["server", "macros"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.53", features = ["rt", "macros", "io-util", "io-std", "net", "sync", "time"] }
+
+# Only for the uid of a socket peer (`src/peer.rs`). Drop it when std's
+# `UnixStream::peer_cred` is stable (rust-lang/rust#42839).
+[target.'cfg(unix)'.dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["net", "rt"] }
 
 [dev-dependencies]
 tempfile = "3.27"
@@ -32,6 +35,8 @@ missing_panics_doc = "allow"
 too_many_lines = "warn"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
+opt-level = "z"
