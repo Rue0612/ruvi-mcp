@@ -17,7 +17,7 @@ Lets any **MCP agent**, like Claude Code, work with [Ruvi](https://github.com/Ru
 - **It sees what you see.** Open files with unsaved changes, your selection, and the errors from your language servers.
 - **Nobody connects without asking.** Ruvi asks about each new agent.
 - **It can't run commands,** and it only opens and edits files inside your project.
-- **Sandboxed,** like every Ruvi plugin.
+- **Sandboxed on Linux,** like every Ruvi plugin.
 
 ## Install
 
@@ -29,6 +29,8 @@ url     = "https://github.com/Rue0612/ruvi-mcp"
 version = "0.1"
 allow   = ["ui", "editor-read", "project-read", "review", "listen-local"]
 ```
+
+On macOS, and on Linux with neither Landlock nor bubblewrap, Ruvi has no sandbox for plugins. It then starts only with `allow_unsandboxed = true` in its table (`:help allow_unsandboxed`).
 
 Releases have binaries for Linux and macOS, x86_64 and aarch64. On Windows, use WSL.
 
