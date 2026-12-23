@@ -12,12 +12,10 @@ mod bridge;
 mod buffers;
 mod framing;
 mod host;
-mod peer;
 mod plugin;
 mod protocol;
 mod relay;
 mod reviews;
-mod sha256;
 mod sockets;
 
 use std::process::ExitCode;

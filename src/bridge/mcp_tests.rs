@@ -1,4 +1,4 @@
-//! Unit tests for the pure-`std` JSON-RPC 2.0 MCP server, schemas, and v2 approval fallback.
+//! Unit tests for the pure-`std` JSON-RPC 2.0 MCP server, schemas and the connection question.
 
 use std::io::Cursor;
 use std::sync::mpsc;
@@ -6,32 +6,31 @@ use std::thread;
 
 use super::*;
 
-fn test_bridge(
-    data_dir: &std::path::Path,
-    identity: Option<PeerIdentity>,
-) -> (Bridge, Host, mpsc::Receiver<Value>) {
+fn test_bridge(data_dir: &std::path::Path) -> (Bridge, Host, mpsc::Receiver<Value>) {
     let (tx, rx) = mpsc::sync_channel(16);
     let host = Host::new(tx);
     let session = Session {
         root: Some(data_dir.to_path_buf()),
         data_dir: data_dir.to_path_buf(),
     };
-    let bridge = Bridge::new(
-        host.clone(),
-        session,
-        Reviews::default(),
-        Approvals::new(data_dir),
-        identity,
-    );
+    let bridge = Bridge::new(host.clone(), session, Reviews::default());
     (bridge, host, rx)
 }
 
-fn fake_identity() -> PeerIdentity {
-    PeerIdentity {
-        exe_path: "/usr/bin/test-agent".to_owned(),
-        exe_sha256: crate::sha256::digest_hex(b"agent-binary"),
-    }
+/// Serves `input` to the end and returns the answers in the order written.
+fn answers(bridge: &Bridge, input: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    bridge
+        .serve_io(&mut Cursor::new(input), &mut out, &|| {})
+        .unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
+
+const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"clientInfo":{"name":"test-agent","version":"1.0"}}}"#;
 
 #[test]
 fn tools_list_exposes_all_seven_tools_with_object_schemas() {
@@ -60,102 +59,120 @@ fn tools_list_exposes_all_seven_tools_with_object_schemas() {
 }
 
 #[test]
-fn uninitialized_session_rejects_tools_and_allows_ping() {
+fn before_initialize_only_ping_is_answered() {
     let tmp = tempfile::tempdir().unwrap();
-    let (mut bridge, _host, _rx) = test_bridge(tmp.path(), Some(fake_identity()));
-
-    let ping = bridge
-        .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
-        .unwrap();
-    assert_eq!(ping["result"], json!({}));
-
-    let list = bridge
-        .handle_message(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
-        .unwrap();
-    assert_eq!(list["error"]["code"], INVALID_REQUEST);
-
-    let call = bridge
-        .handle_message(&json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": { "name": "get_open_buffers", "arguments": {} }
-        }))
-        .unwrap();
-    assert_eq!(call["error"]["code"], INVALID_REQUEST);
-
-    assert!(
-        bridge
-            .handle_message(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
-            .is_none()
-    );
+    let (bridge, _host, _rx) = test_bridge(tmp.path());
+    let input = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_open_buffers"}}"#,
+    ];
+    let answers = answers(&bridge, &input.join("\n"));
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(answers[0]["result"], json!({}));
+    assert_eq!(answers[1]["error"]["code"], INVALID_REQUEST);
+    assert_eq!(answers[2]["error"]["code"], INVALID_REQUEST);
 }
 
+/// An answer the question did not offer, such as an old "always", denies.
 #[test]
-fn unverified_peer_cannot_persist_always_allow_even_if_host_replies_always() {
+fn every_connection_asks_and_only_allow_lets_it_in() {
     let tmp = tempfile::tempdir().unwrap();
-    let (mut bridge, host, rx) = test_bridge(tmp.path(), None);
-
+    let (bridge, host, rx) = test_bridge(tmp.path());
     let responder = thread::spawn(move || {
-        let req = rx.recv().unwrap();
-        assert_eq!(req["method"], methods::UI_CONFIRM);
-        let choices = req["params"]["choices"].as_array().unwrap();
-        assert!(
-            !choices.iter().any(|c| c["id"] == approvals::ALLOW_ALWAYS),
-            "unverified peer prompt must omit Always allow: {req}"
-        );
-        // Even if a host sends "always", the bridge must not persist an unverified entry.
-        host.complete(&json!({
-            "jsonrpc": "2.0",
-            "id": req["id"],
-            "result": { "choice": approvals::ALLOW_ALWAYS }
-        }));
+        for choice in [
+            approvals::ALLOW,
+            approvals::ALLOW,
+            "always",
+            approvals::DENY,
+        ] {
+            let asked = rx.recv().unwrap();
+            assert_eq!(asked["method"], methods::UI_CONFIRM);
+            host.complete(&json!({ "id": asked["id"], "result": { "choice": choice } }));
+        }
     });
-
-    let init = bridge
-        .handle_message(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": { "name": "test-agent", "version": "1.0" }
-            }
-        }))
-        .unwrap();
+    let let_in: Vec<bool> = (0..4)
+        .map(|_| answers(&bridge, INITIALIZE)[0]["result"].is_object())
+        .collect();
     responder.join().unwrap();
-    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
-    assert!(
-        !tmp.path().join(approvals::APPROVALS_FILE).exists(),
-        "approved-clients.json must not be created for an unverified peer"
-    );
+    assert_eq!(let_in, [true, true, false, false]);
+}
+
+/// Calls over the limit are refused instead of piling up; the others still
+/// get their answer.
+#[test]
+fn calls_in_flight_are_limited() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bridge, host, rx) = test_bridge(tmp.path());
+    let responder = thread::spawn(move || {
+        let asked = rx.recv().unwrap();
+        host.complete(&json!({ "id": asked["id"], "result": { "choice": approvals::ALLOW } }));
+        // Holds every answer until all the allowed calls wait at once.
+        let waiting: Vec<Value> = (0..MAX_CALLS_IN_FLIGHT)
+            .map(|_| rx.recv().unwrap())
+            .collect();
+        for asked in waiting {
+            host.complete(&json!({ "id": asked["id"], "result": null }));
+        }
+    });
+    let mut input = vec![INITIALIZE.to_owned()];
+    input.extend((1..=MAX_CALLS_IN_FLIGHT + 1).map(|id| {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": "show_message", "arguments": { "message": "hi" } } })
+        .to_string()
+    }));
+    let answers = answers(&bridge, &input.join("\n"));
+    responder.join().unwrap();
+    let refused: Vec<&Value> = answers.iter().filter(|a| a["error"].is_object()).collect();
+    assert_eq!(refused.len(), 1, "{answers:?}");
+    assert_eq!(refused[0]["id"], MAX_CALLS_IN_FLIGHT + 1);
+    assert_eq!(answers.len(), MAX_CALLS_IN_FLIGHT + 2);
+}
+
+/// Accepts nothing, like an agent that went away.
+struct Broken;
+
+impl Write for Broken {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[test]
-fn serve_io_rejects_oversized_mcp_line_and_reports_parse_errors() {
+fn a_failed_write_ends_the_connection() {
     let tmp = tempfile::tempdir().unwrap();
-    let (mut bridge, _host, _rx) = test_bridge(tmp.path(), Some(fake_identity()));
+    let (bridge, _host, _rx) = test_bridge(tmp.path());
+    let aborted = AtomicUsize::new(0);
+    let mut input = Cursor::new(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+    let err = bridge
+        .serve_io(&mut input, Broken, &|| {
+            aborted.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(aborted.load(Ordering::Relaxed), 1);
+}
 
-    let mut bad_json =
-        Cursor::new(b"{not-json}\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
-    let mut out = Vec::new();
-    bridge.serve_io(&mut bad_json, &mut out).unwrap();
-    let lines: Vec<Value> = String::from_utf8(out)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+#[test]
+fn bad_json_is_answered_and_an_oversized_line_ends_the_connection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bridge, _host, _rx) = test_bridge(tmp.path());
+    let lines = answers(
+        &bridge,
+        "{not-json}\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n",
+    );
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["error"]["code"], PARSE_ERROR);
     assert_eq!(lines[1]["id"], 7);
     assert_eq!(lines[1]["result"], json!({}));
 
     let oversized = vec![b'a'; MAX_MCP_LINE_BYTES + 2];
-    let mut over_reader = Cursor::new(oversized);
-    let mut over_out = Vec::new();
     let err = bridge
-        .serve_io(&mut over_reader, &mut over_out)
+        .serve_io(&mut Cursor::new(oversized), Vec::new(), &|| {})
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 }

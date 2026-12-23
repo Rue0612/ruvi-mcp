@@ -3,7 +3,7 @@
 //! between its own stdin/stdout and the bridge's socket.
 
 use std::env;
-use std::io::{self, Read as _, Write as _};
+use std::io;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};

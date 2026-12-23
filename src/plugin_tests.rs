@@ -87,21 +87,18 @@ fn accept_loop_enforces_connection_cap_and_releases_permits() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let sock_path = tmp.path().join("cap.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
-    let expected_uid = harden_socket(&sock_path).unwrap();
+    harden_socket(&sock_path).unwrap();
     let (tx, _rx) = mpsc::sync_channel(HOST_CHANNEL_CAPACITY);
     let session = Session {
         root: Some(tmp.path().to_path_buf()),
         data_dir: tmp.path().to_path_buf(),
     };
-    let approvals = Approvals::new(tmp.path());
     let stop_flag = Arc::new(AtomicBool::new(false));
     let ctx = AcceptContext {
-        expected_uid,
         stop_flag: Arc::clone(&stop_flag),
         host: Host::new(tx),
         session,
         reviews: Reviews::default(),
-        approvals,
     };
     let handle = thread::spawn(move || {
         accept_loop(&listener, &ctx);

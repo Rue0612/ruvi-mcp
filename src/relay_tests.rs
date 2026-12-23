@@ -1,5 +1,7 @@
 //! How the relay chooses its socket and data directory.
 
+use std::io::Write as _;
+
 use super::*;
 
 fn args(list: &[&str]) -> Vec<String> {

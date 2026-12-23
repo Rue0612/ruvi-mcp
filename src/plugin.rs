@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::{self, BufReader};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,11 +14,9 @@ use std::thread::{self, JoinHandle};
 
 use serde_json::{Value, json};
 
-use crate::approvals::Approvals;
 use crate::bridge::{Bridge, Session};
 use crate::framing::{read_message, write_message};
 use crate::host::{Host, HostError};
-use crate::peer;
 use crate::protocol::{
     CommandRunParams, InitializeParams, METHOD_NOT_FOUND, NotifyParams, PROTOCOL_VERSION,
     REQUIRED_GRANTS, ReviewResolved, methods,
@@ -220,13 +218,10 @@ impl Plugin {
         sockets::remove_stale(&dir);
         let socket = sockets::new_socket_path(&dir);
         let listener = UnixListener::bind(&socket)?;
-        let expected_uid = match harden_socket(&socket) {
-            Ok(uid) => uid,
-            Err(err) => {
-                sockets::remove(&socket);
-                return Err(err);
-            }
-        };
+        if let Err(err) = harden_socket(&socket) {
+            sockets::remove(&socket);
+            return Err(err);
+        }
         let root = session
             .root
             .clone()
@@ -235,15 +230,12 @@ impl Plugin {
             sockets::remove(&socket);
             return Err(err);
         }
-        let approvals = Approvals::new(&session.data_dir);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let ctx = AcceptContext {
-            expected_uid,
             stop_flag: Arc::clone(&stop_flag),
             host: self.host.clone(),
             session: session.clone(),
             reviews: self.reviews.clone(),
-            approvals,
         };
         let thread = thread::spawn(move || {
             accept_loop(&listener, &ctx);
@@ -288,20 +280,18 @@ impl Plugin {
 }
 
 struct AcceptContext {
-    expected_uid: u32,
     stop_flag: Arc<AtomicBool>,
     host: Host,
     session: Session,
     reviews: Reviews,
-    approvals: Approvals,
 }
 
-fn harden_socket(socket: &Path) -> io::Result<u32> {
-    fs::set_permissions(socket, fs::Permissions::from_mode(sockets::SOCKET_MODE))?;
-    Ok(fs::metadata(socket)?.uid())
+/// Only the owner may connect: the socket is 0600 in a 0700 directory.
+fn harden_socket(socket: &Path) -> io::Result<()> {
+    fs::set_permissions(socket, fs::Permissions::from_mode(sockets::SOCKET_MODE))
 }
 
-/// Serves every same-user agent that connects, up to [`MAX_MCP_CONNECTIONS`]
+/// Serves every agent that connects, up to [`MAX_MCP_CONNECTIONS`]
 /// concurrent sessions, each in its own OS thread.
 fn accept_loop(listener: &UnixListener, ctx: &AcceptContext) {
     let active = Arc::new(AtomicUsize::new(0));
@@ -319,26 +309,13 @@ fn accept_loop(listener: &UnixListener, ctx: &AcceptContext) {
         if ctx.stop_flag.load(Ordering::Acquire) {
             break;
         }
-        let creds = match peer::verify_peer(&stream, ctx.expected_uid) {
-            Ok(creds) => creds,
-            Err(err) => {
-                eprintln!("ruvi-mcp: {err}");
-                continue;
-            }
-        };
         if !try_acquire_connection(&active, MAX_MCP_CONNECTIONS) {
             eprintln!("ruvi-mcp: rejecting connection: at limit of {MAX_MCP_CONNECTIONS} clients");
             continue;
         }
-        let (host, session, reviews, approvals, active) = (
-            ctx.host.clone(),
-            ctx.session.clone(),
-            ctx.reviews.clone(),
-            ctx.approvals.clone(),
-            Arc::clone(&active),
-        );
+        let bridge = Bridge::new(ctx.host.clone(), ctx.session.clone(), ctx.reviews.clone());
+        let active = Arc::clone(&active);
         thread::spawn(move || {
-            let mut bridge = Bridge::for_peer(host, session, reviews, approvals, creds);
             if let Err(err) = bridge.serve(stream) {
                 eprintln!("ruvi-mcp: agent connection ended: {err}");
             }

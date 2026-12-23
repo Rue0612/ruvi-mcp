@@ -6,17 +6,20 @@ mod schemas;
 mod tools;
 
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::thread::{self, Scope};
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::approvals::{self, Answer, Approvals};
+use crate::approvals;
 use crate::framing::MAX_MESSAGE_LEN;
 use crate::host::Host;
-use crate::peer::{PeerCredentials, PeerIdentity};
 use crate::protocol::{
     ConfirmResult, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
     methods,
@@ -33,6 +36,8 @@ const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-0
 pub const MAX_MCP_LINE_BYTES: usize = MAX_MESSAGE_LEN;
 /// Write timeout preventing a stalled MCP client from blocking a worker forever.
 const MCP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most tool calls one agent may have waiting at once.
+const MAX_CALLS_IN_FLIGHT: usize = 16;
 
 /// Shown to agents once per connection, after `initialize`.
 const INSTRUCTIONS: &str = "Tools to work with the user's Ruvi editor. Lines and columns are \
@@ -71,150 +76,156 @@ struct ToolCallRequest {
     arguments: Value,
 }
 
-/// One agent connection served over newline-delimited JSON-RPC 2.0.
+/// What to do with one message from the agent.
+enum Step {
+    /// A notification: nothing goes back.
+    Silent,
+    /// Answer at once.
+    Reply(Value),
+    /// Run a tool on its own thread; it may wait for the user.
+    Call { id: Value, params: Value },
+}
+
+/// Serves one agent over newline-delimited JSON-RPC 2.0.
 pub struct Bridge {
     host: Host,
     session: Session,
     reviews: Reviews,
-    approvals: Approvals,
-    peer_creds: Option<PeerCredentials>,
-    peer_identity: Option<PeerIdentity>,
-    initialized: bool,
 }
 
 impl Bridge {
-    /// Creates a bridge with a pre-resolved peer identity (used by unit tests).
     #[must_use]
-    pub const fn new(
-        host: Host,
-        session: Session,
-        reviews: Reviews,
-        approvals: Approvals,
-        peer_identity: Option<PeerIdentity>,
-    ) -> Self {
+    pub const fn new(host: Host, session: Session, reviews: Reviews) -> Self {
         Self {
             host,
             session,
             reviews,
-            approvals,
-            peer_creds: None,
-            peer_identity,
-            initialized: false,
         }
     }
 
-    /// Creates a bridge for an accepted Unix socket peer, deferring executable
-    /// hashing until the client actually sends `initialize`.
-    #[must_use]
-    pub const fn for_peer(
-        host: Host,
-        session: Session,
-        reviews: Reviews,
-        approvals: Approvals,
-        peer_creds: PeerCredentials,
-    ) -> Self {
-        Self {
-            host,
-            session,
-            reviews,
-            approvals,
-            peer_creds: Some(peer_creds),
-            peer_identity: None,
-            initialized: false,
-        }
-    }
-
-    /// Serves newline-delimited MCP JSON-RPC frames on `stream` until EOF or error.
-    pub fn serve(&mut self, stream: UnixStream) -> io::Result<()> {
-        let mut writer = stream.try_clone()?;
-        let _ = writer.set_write_timeout(Some(MCP_WRITE_TIMEOUT));
-        let mut reader = BufReader::new(stream);
-        self.serve_io(&mut reader, &mut writer)
-    }
-
-    /// Serves newline-delimited MCP JSON-RPC frames over arbitrary reader/writer.
-    pub(crate) fn serve_io<R: BufRead, W: Write>(
-        &mut self,
-        reader: &mut R,
-        writer: &mut W,
-    ) -> io::Result<()> {
-        let mut line_buf = Vec::new();
-        loop {
-            line_buf.clear();
-            let read = reader
-                .by_ref()
-                .take((MAX_MCP_LINE_BYTES + 1) as u64)
-                .read_until(b'\n', &mut line_buf)?;
-            if read == 0 {
-                return Ok(());
-            }
-            if line_buf.len() > MAX_MCP_LINE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "MCP message larger than the limit",
-                ));
-            }
-            let Ok(text) = std::str::from_utf8(&line_buf) else {
-                write_json_line(
-                    writer,
-                    &error_response(&Value::Null, PARSE_ERROR, "non-UTF-8 MCP frame"),
-                )?;
-                continue;
-            };
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let response = match serde_json::from_str::<Value>(trimmed) {
-                Ok(message) => self.handle_message(&message),
-                Err(err) => Some(error_response(
-                    &Value::Null,
-                    PARSE_ERROR,
-                    &format!("invalid JSON: {err}"),
-                )),
-            };
-            if let Some(reply) = response {
-                write_json_line(writer, &reply)?;
-            }
-        }
-    }
-
-    /// Handles one decoded JSON-RPC message; returns `None` for notifications.
-    pub(crate) fn handle_message(&mut self, message: &Value) -> Option<Value> {
-        let Some(method) = message.get("method").and_then(Value::as_str) else {
-            return message.get("id").map(|id| {
-                error_response(id, INVALID_REQUEST, "JSON-RPC request must include method")
-            });
-        };
-        let id = message.get("id")?;
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let outcome = match method {
-            "initialize" => self.handle_initialize(params),
-            "ping" => Ok(json!({})),
-            "tools/list" => self.require_initialized().map(|()| schemas::tools_list()),
-            "tools/call" => self
-                .require_initialized()
-                .and_then(|()| self.handle_tool_call(params)),
-            _ => Err((METHOD_NOT_FOUND, format!("unknown method {method}"))),
-        };
-        Some(match outcome {
-            Ok(result) => json!({ "jsonrpc": JSONRPC_VERSION, "id": id, "result": result }),
-            Err((code, msg)) => error_response(id, code, &msg),
+    /// Serves `stream` until the agent closes it, then waits for its open
+    /// tool calls.
+    pub fn serve(&self, stream: UnixStream) -> io::Result<()> {
+        let writer = stream.try_clone()?;
+        writer.set_write_timeout(Some(MCP_WRITE_TIMEOUT))?;
+        let on_write_error = stream.try_clone()?;
+        self.serve_io(&mut BufReader::new(stream), writer, &|| {
+            // Part of a line may be out already: end the connection.
+            let _ = on_write_error.shutdown(Shutdown::Both);
         })
     }
 
-    fn require_initialized(&self) -> Result<(), (i64, String)> {
-        if self.initialized {
+    /// [`Bridge::serve`] over any reader and writer. `abort` runs when an
+    /// answer cannot be written, and must end the reader.
+    fn serve_io<R: BufRead, W: Write + Send>(
+        &self,
+        reader: &mut R,
+        writer: W,
+        abort: &(dyn Fn() + Sync),
+    ) -> io::Result<()> {
+        let answers = Answers {
+            writer: Mutex::new(writer),
+            calls: AtomicUsize::new(0),
+            abort,
+        };
+        thread::scope(|scope| {
+            let mut initialized = false;
+            let mut line = Vec::new();
+            while read_line(reader, &mut line)? {
+                match self.step(&line, &mut initialized) {
+                    Step::Silent => {}
+                    Step::Reply(answer) => answers.write(&answer)?,
+                    Step::Call { id, params } => {
+                        if let Err(refused) = self.start_call(scope, &answers, &id, params) {
+                            answers.write(&error_response(&id, INTERNAL_ERROR, refused))?;
+                        }
+                    }
+                }
+            }
             Ok(())
-        } else {
-            Err((
-                INVALID_REQUEST,
-                "MCP session is not initialized; call initialize first".to_owned(),
-            ))
-        }
+        })
     }
 
-    fn handle_initialize(&mut self, params: Value) -> Result<Value, (i64, String)> {
+    /// Runs one tool call on its own thread, so that an open review does not
+    /// hold up the agent's other requests.
+    fn start_call<'scope, W: Write + Send>(
+        &'scope self,
+        scope: &'scope Scope<'scope, '_>,
+        answers: &'scope Answers<'scope, W>,
+        id: &Value,
+        params: Value,
+    ) -> Result<(), &'static str> {
+        // Only the reading thread adds calls, so the count cannot pass the limit.
+        if answers.calls.load(Ordering::Acquire) >= MAX_CALLS_IN_FLIGHT {
+            return Err("too many tool calls are waiting; try again after one ends");
+        }
+        answers.calls.fetch_add(1, Ordering::AcqRel);
+        let call_id = id.clone();
+        let spawned = thread::Builder::new().spawn_scoped(scope, move || {
+            let answer = response(&call_id, self.handle_tool_call(params));
+            // The writer already ended the connection on an error.
+            let _ = answers.write(&answer);
+            answers.calls.fetch_sub(1, Ordering::AcqRel);
+        });
+        if spawned.is_err() {
+            answers.calls.fetch_sub(1, Ordering::AcqRel);
+            return Err("cannot start a thread for this call");
+        }
+        Ok(())
+    }
+
+    /// Decides what one line from the agent asks for.
+    fn step(&self, line: &[u8], initialized: &mut bool) -> Step {
+        let Ok(text) = std::str::from_utf8(line) else {
+            return Step::Reply(error_response(
+                &Value::Null,
+                PARSE_ERROR,
+                "non-UTF-8 MCP frame",
+            ));
+        };
+        if text.trim().is_empty() {
+            return Step::Silent;
+        }
+        let message: Value = match serde_json::from_str(text) {
+            Ok(message) => message,
+            Err(err) => {
+                let text = format!("invalid JSON: {err}");
+                return Step::Reply(error_response(&Value::Null, PARSE_ERROR, &text));
+            }
+        };
+        let id = message.get("id").cloned();
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            return id.map_or(Step::Silent, |id| {
+                Step::Reply(error_response(
+                    &id,
+                    INVALID_REQUEST,
+                    "JSON-RPC request must include method",
+                ))
+            });
+        };
+        let Some(id) = id else {
+            return Step::Silent;
+        };
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let outcome = match method {
+            "ping" => Ok(json!({})),
+            "initialize" => {
+                let answer = self.handle_initialize(params);
+                *initialized |= answer.is_ok();
+                answer
+            }
+            "tools/list" | "tools/call" if !*initialized => Err((
+                INVALID_REQUEST,
+                "MCP session is not initialized; call initialize first".to_owned(),
+            )),
+            "tools/list" => Ok(schemas::tools_list()),
+            "tools/call" => return Step::Call { id, params },
+            _ => Err((METHOD_NOT_FOUND, format!("unknown method {method}"))),
+        };
+        Step::Reply(response(&id, outcome))
+    }
+
+    fn handle_initialize(&self, params: Value) -> Result<Value, (i64, String)> {
         let request: InitializeRequest = if params.is_null() {
             InitializeRequest::default()
         } else {
@@ -222,7 +233,6 @@ impl Bridge {
                 .map_err(|err| (INVALID_PARAMS, format!("invalid initialize params: {err}")))?
         };
         self.approve(&request.client_info)?;
-        self.initialized = true;
         let version = negotiate_version(request.protocol_version.as_deref());
         Ok(json!({
             "protocolVersion": version,
@@ -249,45 +259,58 @@ impl Bridge {
         }))
     }
 
-    /// Asks the user whether `client` may connect, unless its v2 identity is
-    /// already always allowed. When peer binary identity cannot be verified,
-    /// `"Always allow"` is never matched or saved (fail-safe to `"Allow once"`).
-    fn approve(&mut self, client: &ClientInfo) -> Result<(), (i64, String)> {
-        if self.peer_identity.is_none()
-            && let Some(creds) = self.peer_creds.take()
-        {
-            self.peer_identity = crate::peer::resolve_identity(creds);
-        }
-        if let Some(identity) = self.peer_identity.as_ref()
-            && self.approvals.is_always_allowed(&client.name, identity)
-        {
-            return Ok(());
-        }
-        let question =
-            approvals::question(&client.name, &client.version, self.peer_identity.as_ref());
+    /// Asks the user whether `client` may connect.
+    fn approve(&self, client: &ClientInfo) -> Result<(), (i64, String)> {
+        let question = approvals::question(&client.name, &client.version);
         let answer: ConfirmResult = self
             .host
             .request(methods::UI_CONFIRM, &question)
             .map_err(|err| (INTERNAL_ERROR, format!("cannot ask the user: {err}")))?;
-        match Answer::from_choice(answer.choice.as_deref()) {
-            Answer::Once => Ok(()),
-            Answer::Always => {
-                if let Some(identity) = self.peer_identity.as_ref()
-                    && let Err(err) = self.approvals.allow_always(&client.name, identity)
-                {
-                    eprintln!(
-                        "ruvi-mcp: cannot remember {}: {err}",
-                        approvals::sanitize_display(&client.name)
-                    );
-                }
-                Ok(())
-            }
-            Answer::Deny => Err((
+        if approvals::is_allowed(answer.choice.as_deref()) {
+            Ok(())
+        } else {
+            Err((
                 INVALID_REQUEST,
                 "the user denied this connection in Ruvi".to_owned(),
-            )),
+            ))
         }
     }
+}
+
+/// The answers of one connection, written whole by whichever thread has one.
+struct Answers<'a, W> {
+    writer: Mutex<W>,
+    calls: AtomicUsize,
+    abort: &'a (dyn Fn() + Sync),
+}
+
+impl<W: Write> Answers<'_, W> {
+    fn write(&self, answer: &Value) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec(answer)?;
+        bytes.push(b'\n');
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let written = writer.write_all(&bytes).and_then(|()| writer.flush());
+        if written.is_err() {
+            (self.abort)();
+        }
+        written
+    }
+}
+
+/// Reads the next line into `line`; `false` at the end of input.
+fn read_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Result<bool> {
+    line.clear();
+    let read = reader
+        .by_ref()
+        .take((MAX_MCP_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', line)?;
+    if line.len() > MAX_MCP_LINE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MCP message larger than the limit",
+        ));
+    }
+    Ok(read > 0)
 }
 
 fn negotiate_version(requested: Option<&str>) -> &'static str {
@@ -301,19 +324,19 @@ fn negotiate_version(requested: Option<&str>) -> &'static str {
         .unwrap_or(LATEST_MCP_VERSION)
 }
 
+fn response(id: &Value, outcome: Result<Value, (i64, String)>) -> Value {
+    match outcome {
+        Ok(result) => json!({ "jsonrpc": JSONRPC_VERSION, "id": id, "result": result }),
+        Err((code, message)) => error_response(id, code, &message),
+    }
+}
+
 fn error_response(id: &Value, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": JSONRPC_VERSION,
         "id": id,
         "error": { "code": code, "message": message },
     })
-}
-
-fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(value)?;
-    bytes.push(b'\n');
-    writer.write_all(&bytes)?;
-    writer.flush()
 }
 
 #[cfg(test)]

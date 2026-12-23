@@ -34,8 +34,8 @@ fn dirs() -> Dirs {
     }
 }
 
-/// Connects an agent and lets it in with `choice` ("once" or "always").
-fn connect(ruvi: &mut FakeRuvi, dirs: &Dirs, cwd: &Path, choice: &str) -> Agent {
+/// Connects an agent and lets it in.
+fn connect(ruvi: &mut FakeRuvi, dirs: &Dirs, cwd: &Path) -> Agent {
     let mut agent = Agent::connect(cwd, &dirs.xdg);
     let id = agent.initialize_request();
     let question = ruvi.expect_request("ui/confirm");
@@ -45,7 +45,7 @@ fn connect(ruvi: &mut FakeRuvi, dirs: &Dirs, cwd: &Path, choice: &str) -> Agent 
             .unwrap()
             .contains("test-agent 1.0")
     );
-    ruvi.answer(&question, &json!({ "choice": choice }));
+    ruvi.answer(&question, &json!({ "choice": "once" }));
     let answer = agent.response(id);
     assert!(
         answer["result"]["capabilities"]["tools"].is_object(),
@@ -70,7 +70,7 @@ fn agent_lists_tools_and_reads_the_editor() {
     let mut ruvi = FakeRuvi::start();
     ruvi.initialize(&dirs.data, &dirs.root);
     let socket = wait_for_socket(&dirs.data.join("sockets"));
-    let mut agent = connect(&mut ruvi, &dirs, &dirs.root.join("src"), "once");
+    let mut agent = connect(&mut ruvi, &dirs, &dirs.root.join("src"));
 
     let id = agent.request("tools/list", &json!({}));
     let tools = agent.response(id)["result"]["tools"].clone();
@@ -131,12 +131,7 @@ fn propose_edit_answers_with_the_users_decision() {
     let mut ruvi = FakeRuvi::start();
     ruvi.initialize(&dirs.data, &dirs.root);
     wait_for_socket(&dirs.data.join("sockets"));
-    let initial_choice = if cfg!(target_os = "linux") {
-        "always"
-    } else {
-        "once"
-    };
-    let mut agent = connect(&mut ruvi, &dirs, &dirs.root, initial_choice);
+    let mut agent = connect(&mut ruvi, &dirs, &dirs.root);
 
     let edit = json!({ "start": { "line": 0, "col": 3 }, "end": { "line": 0, "col": 7 }, "text": "start" });
     let id = agent.call(
@@ -160,75 +155,73 @@ fn propose_edit_answers_with_the_users_decision() {
     assert_eq!(decided["decision"], "partial");
     assert_eq!(decided["applied"][0]["acceptedHunks"], 1);
     agent.close();
-
-    // On Linux, "always" binds (client_name, peer_exe_path, peer_exe_sha256) in
-    // schema v2 so the next connection from the same binary asks nothing. On
-    // non-Linux Unix without `/proc/<pid>/exe`, the bridge fails safe to "once".
-    let mut again = Agent::connect(&dirs.root, &dirs.xdg);
-    let id = again.initialize_request();
-    #[cfg(target_os = "linux")]
-    {
-        let stored: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(dirs.data.join("approved-clients.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(stored["version"], 2);
-        assert_eq!(stored["clients"][0]["client_name"], "test-agent");
-        assert!(stored["clients"][0]["peer_exe_path"].is_string());
-        assert_eq!(
-            stored["clients"][0]["peer_exe_sha256"]
-                .as_str()
-                .unwrap()
-                .len(),
-            64
-        );
-        assert!(again.response(id)["result"].is_object());
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let question = ruvi.expect_request("ui/confirm");
-        let choices = question["params"]["choices"].as_array().unwrap();
-        assert!(
-            !choices.iter().any(|c| c["id"] == "always"),
-            "non-Linux peers without verified exe identity must not offer Always allow"
-        );
-        ruvi.answer(&question, &json!({ "choice": "once" }));
-        assert!(again.response(id)["result"].is_object());
-    }
-    again.close();
     ruvi.stop();
 }
 
+/// The agent keeps working while the user reads a review.
 #[test]
-fn v1_approvals_file_is_invalidated_and_reapproved_cleanly() {
+fn other_requests_are_answered_while_a_review_is_open() {
     let dirs = dirs();
-    let approvals_path = dirs.data.join("approved-clients.json");
-    std::fs::write(&approvals_path, r#"{"clients":["test-agent"]}"#).unwrap();
-
     let mut ruvi = FakeRuvi::start();
     ruvi.initialize(&dirs.data, &dirs.root);
     wait_for_socket(&dirs.data.join("sockets"));
+    let mut agent = connect(&mut ruvi, &dirs, &dirs.root);
 
-    // Even though "test-agent" was listed in v1, the bridge must still ask.
-    let mut agent = Agent::connect(&dirs.root, &dirs.xdg);
-    let id = agent.initialize_request();
-    let question = ruvi.expect_request("ui/confirm");
-    let choice = if cfg!(target_os = "linux") {
-        "always"
-    } else {
-        "once"
-    };
-    ruvi.answer(&question, &json!({ "choice": choice }));
-    assert!(agent.response(id)["result"].is_object());
+    let review = agent.call(
+        "propose_edit",
+        &json!({ "path": "src/main.rs", "edits": [] }),
+    );
+    let asked = ruvi.expect_request("review/propose");
+    ruvi.answer(&asked, &json!({ "review": 1 }));
+
+    let ping = agent.request("ping", &json!({}));
+    assert!(agent.response(ping)["result"].is_object());
+    let buffers = agent.call("get_open_buffers", &json!({}));
+    let asked = ruvi.expect_request("editor/state");
+    ruvi.answer(&asked, &state(&dirs.root));
+    assert_eq!(tool_output(&agent.response(buffers))["active"], 1);
+
+    ruvi.send(
+        &json!({ "jsonrpc": "2.0", "method": "review/resolved", "params": {
+        "review": 1, "decision": "rejected", "applied": [] } }),
+    );
+    assert_eq!(tool_output(&agent.response(review))["decision"], "rejected");
     agent.close();
+    ruvi.stop();
+}
 
-    #[cfg(target_os = "linux")]
-    {
-        let stored: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&approvals_path).unwrap()).unwrap();
-        assert_eq!(stored["version"], 2);
-        assert_eq!(stored["clients"][0]["client_name"], "test-agent");
+/// Approvals saved by older versions let nobody in, and none are saved.
+#[test]
+fn saved_approvals_are_ignored_and_every_connection_asks() {
+    let dirs = dirs();
+    let saved = dirs.data.join("approved-clients.json");
+    let old = r#"{"clients":["test-agent"]}"#;
+    std::fs::write(&saved, old).unwrap();
+    let mut ruvi = FakeRuvi::start();
+    ruvi.initialize(&dirs.data, &dirs.root);
+    wait_for_socket(&dirs.data.join("sockets"));
+    for _ in 0..2 {
+        connect(&mut ruvi, &dirs, &dirs.root).close();
     }
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), old);
+    ruvi.stop();
+}
+
+/// Ruvi runs plugins in their own process namespace, where the kernel hides
+/// who is on the other side of the socket.
+#[cfg(target_os = "linux")]
+#[test]
+fn agents_connect_when_the_plugin_runs_in_a_sandbox() {
+    let dirs = dirs();
+    let Some(mut ruvi) = FakeRuvi::start_sandboxed(&dirs.data) else {
+        return;
+    };
+    ruvi.initialize(&dirs.data, &dirs.root);
+    wait_for_socket(&dirs.data.join("sockets"));
+    let mut agent = connect(&mut ruvi, &dirs, &dirs.root);
+    let id = agent.request("tools/list", &json!({}));
+    assert!(agent.response(id)["result"]["tools"].is_array());
+    agent.close();
     ruvi.stop();
 }
 
@@ -254,7 +247,7 @@ fn ruvi_errors_reach_the_agent_as_tool_errors() {
     let mut ruvi = FakeRuvi::start();
     ruvi.initialize(&dirs.data, &dirs.root);
     wait_for_socket(&dirs.data.join("sockets"));
-    let mut agent = connect(&mut ruvi, &dirs, &dirs.root, "once");
+    let mut agent = connect(&mut ruvi, &dirs, &dirs.root);
     let id = agent.call("open_file", &json!({ "path": "src/missing.rs" }));
     let asked = ruvi.expect_request("editor/open");
     ruvi.send(&json!({ "jsonrpc": "2.0", "id": asked["id"],
@@ -277,7 +270,7 @@ fn path_escape_and_data_dir_are_blocked_by_bridge() {
     let mut ruvi = FakeRuvi::start();
     ruvi.initialize(&dirs.data, &dirs.root);
     wait_for_socket(&dirs.data.join("sockets"));
-    let mut agent = connect(&mut ruvi, &dirs, &dirs.root, "once");
+    let mut agent = connect(&mut ruvi, &dirs, &dirs.root);
 
     let escape_id = agent.call("open_file", &json!({ "path": "../outside.rs" }));
     let escape_answer = agent.response(escape_id);

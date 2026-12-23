@@ -29,7 +29,39 @@ pub struct FakeRuvi {
 
 impl FakeRuvi {
     pub fn start() -> Self {
-        let mut child = Command::new(BIN)
+        Self::spawn(&mut Command::new(BIN))
+    }
+
+    /// Starts the plugin in namespaces of its own, as Ruvi does with bwrap.
+    /// `None` where bwrap cannot run, which is an error in CI.
+    #[cfg(target_os = "linux")]
+    pub fn start_sandboxed(data_dir: &Path) -> Option<Self> {
+        let sandbox = |program: &str| {
+            let mut command = Command::new("bwrap");
+            command
+                .args(["--unshare-all", "--die-with-parent", "--new-session"])
+                .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
+                .arg("--bind")
+                .args([data_dir, data_dir])
+                .arg(program);
+            command
+        };
+        let works = sandbox("true")
+            .status()
+            .is_ok_and(|status| status.success());
+        if !works {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "bwrap must work in CI"
+            );
+            eprintln!("skipped: bwrap cannot run here");
+            return None;
+        }
+        Some(Self::spawn(&mut sandbox(BIN)))
+    }
+
+    fn spawn(command: &mut Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
