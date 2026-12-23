@@ -90,6 +90,7 @@ jobs:
       - name: Install bubblewrap
         if: runner.os == 'Linux'
         run: |
+          sudo apt-get update -q
           sudo apt-get install -y -q bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test
