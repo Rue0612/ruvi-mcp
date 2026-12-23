@@ -12,6 +12,7 @@ mod bridge;
 mod buffers;
 mod framing;
 mod host;
+mod peer;
 mod plugin;
 mod protocol;
 mod relay;

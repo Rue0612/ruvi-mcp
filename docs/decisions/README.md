@@ -5,4 +5,4 @@ wire protocol and release profile).
 
 | # | Decision |
 | --- | --- |
-| [0001](./0001-std-mcp-server.md) | MCP server on `std` alone, and a question at every connection |
+| [0001](./0001-std-mcp-server.md) | Small MCP server on `std`, and a question at every connection |

@@ -83,7 +83,7 @@ plugin API. `propose_edit` waits for your decision and returns it
   commands.
 - The socket lives in the plugin's data directory
   (`~/.local/share/ruvi/plugin-data/ruvi-mcp/sockets/`, mode `0700`), so only
-  your user can reach it.
+  your user can reach it, and the plugin checks the user of each connection.
 - Ruvi asks at every connection and remembers no agent: an agent only gives a
   name, and another program could give the same one. Approvals saved by 0.1.0
   in `~/.local/share/ruvi/plugin-data/ruvi-mcp/approved-clients.json` no

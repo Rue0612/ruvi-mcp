@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::{self, BufReader};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::bridge::{Bridge, Session};
 use crate::framing::{read_message, write_message};
 use crate::host::{Host, HostError};
+use crate::peer::PeerCheck;
 use crate::protocol::{
     CommandRunParams, InitializeParams, METHOD_NOT_FOUND, NotifyParams, PROTOCOL_VERSION,
     REQUIRED_GRANTS, ReviewResolved, methods,
@@ -218,10 +219,13 @@ impl Plugin {
         sockets::remove_stale(&dir);
         let socket = sockets::new_socket_path(&dir);
         let listener = UnixListener::bind(&socket)?;
-        if let Err(err) = harden_socket(&socket) {
-            sockets::remove(&socket);
-            return Err(err);
-        }
+        let peers = match harden_socket(&socket).and_then(PeerCheck::new) {
+            Ok(peers) => peers,
+            Err(err) => {
+                sockets::remove(&socket);
+                return Err(err);
+            }
+        };
         let root = session
             .root
             .clone()
@@ -232,6 +236,7 @@ impl Plugin {
         }
         let stop_flag = Arc::new(AtomicBool::new(false));
         let ctx = AcceptContext {
+            peers,
             stop_flag: Arc::clone(&stop_flag),
             host: self.host.clone(),
             session: session.clone(),
@@ -280,18 +285,20 @@ impl Plugin {
 }
 
 struct AcceptContext {
+    peers: PeerCheck,
     stop_flag: Arc<AtomicBool>,
     host: Host,
     session: Session,
     reviews: Reviews,
 }
 
-/// Only the owner may connect: the socket is 0600 in a 0700 directory.
-fn harden_socket(socket: &Path) -> io::Result<()> {
-    fs::set_permissions(socket, fs::Permissions::from_mode(sockets::SOCKET_MODE))
+/// Leaves the socket to its owner alone and returns the owner's uid.
+fn harden_socket(socket: &Path) -> io::Result<u32> {
+    fs::set_permissions(socket, fs::Permissions::from_mode(sockets::SOCKET_MODE))?;
+    Ok(fs::metadata(socket)?.uid())
 }
 
-/// Serves every agent that connects, up to [`MAX_MCP_CONNECTIONS`]
+/// Serves every same-user agent that connects, up to [`MAX_MCP_CONNECTIONS`]
 /// concurrent sessions, each in its own OS thread.
 fn accept_loop(listener: &UnixListener, ctx: &AcceptContext) {
     let active = Arc::new(AtomicUsize::new(0));
@@ -309,6 +316,13 @@ fn accept_loop(listener: &UnixListener, ctx: &AcceptContext) {
         if ctx.stop_flag.load(Ordering::Acquire) {
             break;
         }
+        let stream = match ctx.peers.verify(stream) {
+            Ok(stream) => stream,
+            Err(err) => {
+                eprintln!("ruvi-mcp: connection refused: {err}");
+                continue;
+            }
+        };
         if !try_acquire_connection(&active, MAX_MCP_CONNECTIONS) {
             eprintln!("ruvi-mcp: rejecting connection: at limit of {MAX_MCP_CONNECTIONS} clients");
             continue;
