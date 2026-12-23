@@ -26,7 +26,6 @@
 - **Remembering the connecting program's path and hash:** agents connect through
   `ruvi-mcp connect`, so the program is the same for all of them. The kernel
   also hides it from a plugin in a sandbox.
-
 - **`rustix` for the user check:** it fails in a sandbox, where the kernel hides
   the other process's id.
 - **`nix` for the user check:** a new crate, with an open report on the function
