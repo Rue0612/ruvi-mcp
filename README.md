@@ -5,30 +5,23 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square)](./Cargo.toml)
 [![GitHub Sponsors](https://img.shields.io/github/sponsors/Rue0612?style=flat-square&logo=githubsponsors&logoColor=white&color=ea4aaa&label=Sponsor)](https://github.com/sponsors/Rue0612)
 
-A [Ruvi](https://github.com/Rue0612/ruvi) plugin that lets **MCP agents**, such as Claude Code, work with the editor: see open buffers, the selection and diagnostics, open files, and **propose edits that you review** before anything changes.
+Lets any **MCP agent**, like Claude Code, work with [Ruvi](https://github.com/Rue0612/ruvi): it sees what you see, and proposes edits that you review before anything changes.
 
-> **Early stage:** like Ruvi itself, ruvi-mcp is under active development — expect rough edges and breaking changes.
+> **Early stage:** expect rough edges and breaking changes.
 
 ![Demo GIF: :Mcp starts the bridge, Ruvi asks before an agent connects, the agent's edit opens in Ruvi's review view and is applied only after it is accepted](./docs/demo.gif)
 
-*Recorded from a real run of Ruvi and this plugin; the agent is a small scripted MCP client (`demo-agent`) talking to the relay over stdio, exactly as Claude Code would.*
-
 ## Why ruvi-mcp?
 
-- **You stay in charge:** agents never write to your files. Every edit opens in Ruvi's review view, hunk by hunk, and nothing changes until you accept.
-- **Ruvi asks first:** a new agent gets in only after you allow it, once or always.
-- **Sandboxed like every Ruvi plugin:** it runs out of process under Ruvi's Bubblewrap + Landlock sandbox, with only the capabilities you grant in `allow`.
-- **Nothing to build:** Ruvi installs a prebuilt executable from the GitHub release and checks its SHA-256 against `packages.lock` ([decision 0014](https://github.com/Rue0612/ruvi/blob/main/docs/decisions/0014-plugins-ship-prebuilt-executables.md)).
-
-It follows Ruvi's [decision 0007](https://github.com/Rue0612/ruvi/blob/main/docs/decisions/0007-ai-bridge-mcp-plugin.md): the plugin listens on a local socket, a small relay (`ruvi-mcp connect`) joins an agent to it, and Ruvi asks you before a new agent gets in.
-
-```
-agent ──stdio──▶ ruvi-mcp connect ──socket──▶ ruvi-mcp (plugin) ──JSON-RPC──▶ Ruvi
-```
+- **You have the last word.** Every edit opens as a review in Ruvi, change by change. Nothing is written until you accept.
+- **It sees what you see.** Open files with unsaved changes, your selection, and the errors from your language servers.
+- **Nobody connects without asking.** Ruvi asks about each new agent.
+- **It can't run commands,** and it only opens and edits files inside your project.
+- **Sandboxed,** like every Ruvi plugin.
 
 ## Install
 
-Add the plugin to Ruvi's `config.toml`:
+Add this to `~/.config/ruvi/config.toml`, then run `ruvi --sync`:
 
 ```toml
 [plugin.ruvi-mcp]
@@ -37,101 +30,58 @@ version = "0.1"
 allow   = ["ui", "editor-read", "project-read", "review", "listen-local"]
 ```
 
-Then run `ruvi --sync` (or install it from `:Packages`). Ruvi downloads the
-prebuilt executable for your platform from the release, checks its SHA-256
-and records it in `packages.lock`; you do not need Rust. `:Packages` updates
-it the same way.
+Releases have binaries for Linux and macOS, x86_64 and aarch64. On Windows, use WSL.
 
 ## Connect an agent
 
-1. In Ruvi, run `:Mcp`. The plugin starts listening and tells you the exact
-   command for the next step.
-2. Register the relay with your agent once. For Claude Code:
+1. Run `:Mcp` in Ruvi. It shows the exact command for the next step.
+2. Add it to your agent, once. For Claude Code:
 
    ```sh
    claude mcp add ruvi -- ~/.local/share/ruvi/plugins/ruvi-mcp/source/target/release/ruvi-mcp connect
    ```
 
-3. Start the agent inside your project. The first time it connects, Ruvi asks
-   whether to let it in: **once**, **always** (remembered by the agent's name)
-   or **no**.
+3. Start the agent inside your project. Ruvi asks: allow this time, always allow, or deny.
 
-The relay finds the right Ruvi by the directory the agent runs in: it picks
-the instance whose project contains that directory, the deepest one first,
-then the newest. To choose a socket yourself, pass `--socket <path>` or set
-`RUVI_MCP_SOCKET`.
+The agent connects to the Ruvi that has its directory open. To choose another, use `--socket <path>` or `RUVI_MCP_SOCKET`.
 
 ## Tools
 
-| Tool               | What it does                                                    |
-| ------------------ | --------------------------------------------------------------- |
-| `get_open_buffers` | The active buffer, cursor, mode and every open buffer           |
-| `read_buffer`      | Text of the active buffer or an open file, optionally some lines |
-| `get_selection`    | The Visual selection and its text, or nothing                   |
-| `get_diagnostics`  | Diagnostics for one file or all buffers                         |
-| `open_file`        | Opens a file in Ruvi, optionally at a line and column           |
-| `propose_edit`     | Proposes edits; you accept or reject them in Ruvi's review view |
-| `show_message`     | Shows a message in Ruvi                                         |
+| Tool | What it does |
+|---|---|
+| `get_open_buffers` | Open files, the active one, the cursor and the mode |
+| `read_buffer` | Text of an open file, all or some lines |
+| `get_selection` | Your selection |
+| `get_diagnostics` | Errors and warnings, for one file or all |
+| `open_file` | Open a file, at a line if you want |
+| `propose_edit` | Propose edits, and wait for your answer: `accepted`, `partial` or `rejected` |
+| `show_message` | Show a message in Ruvi |
 
-Lines and columns are 0-based and columns count characters, as in Ruvi's
-plugin API. `propose_edit` waits for your decision and returns it
-(`accepted`, `partial` or `rejected`).
+Lines and columns start at 0, and columns count characters.
 
 ## Security
 
-- Agents never write to your files directly: every edit goes through Ruvi's
-  review, where you accept or reject each change. There is no tool that runs
-  commands.
-- The socket lives in the plugin's data directory
-  (`~/.local/share/ruvi/plugin-data/ruvi-mcp/sockets/`, mode `0700`), so only
-  your user can reach it, and Ruvi still asks before each new agent.
-- Agents you allowed with **always** are kept in
-  `~/.local/share/ruvi/plugin-data/ruvi-mcp/approved-clients.json`. Delete a
-  name from it (or the file) to be asked again.
-
-## Platforms
-
-Releases ship executables for Linux (x86_64 and aarch64, static) and macOS
-(Apple silicon and Intel). Windows is not supported yet because the bridge
-uses Unix sockets; WSL works.
-
-A socket path can be at most 108 bytes on Linux and 104 on macOS. The default
-data directory stays well under that, but a long `$XDG_DATA_HOME` can go over
-it; `:Mcp` then says it cannot listen.
+- The socket is private to your user, in `~/.local/share/ruvi/plugin-data/ruvi-mcp/sockets/`.
+- "Always allow" remembers the **name** the agent gives, and another program could use the same name. To be asked again, delete it from `approved-clients.json` in `~/.local/share/ruvi/plugin-data/ruvi-mcp/`.
+- If `:Mcp` can't listen, your `$XDG_DATA_HOME` may be too long: a socket path fits 108 bytes on Linux and 104 on macOS.
 
 ## Development
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
 cargo deny --locked check
 ```
 
-The tests in `tests/` run the real binary twice, once as the plugin driven by
-a fake Ruvi and once as the relay driven by a fake agent.
+- **Try a change in Ruvi:** use `rev = "<full hash>"` instead of `version`, then run `cargo build --release --locked` in `~/.local/share/ruvi/plugins/ruvi-mcp/source`.
+- **Release:** bump `version` in `Cargo.toml` and `ruvi-plugin.toml`, merge, then push a signed tag like `v0.2.0`.
 
-To try a change in Ruvi, pin the plugin to a commit with `rev = "<full
-hash>"` instead of `version`: Ruvi then installs the source only, and you
-build it in place with `cargo build --release --locked` in
-`~/.local/share/ruvi/plugins/ruvi-mcp/source` (`:help plugin-release`).
+## Sponsor
 
-## Releasing
+Sponsorships pay for the AI and API costs of building Ruvi and its plugins.
 
-Bump `version` in both `Cargo.toml` and `ruvi-plugin.toml`, merge, then push a
-signed tag such as `v0.2.0`. `.github/workflows/release.yml` runs the full CI,
-builds the four executables listed in `[release.assets]`, checks that the
-tag matches both versions and that every listed asset was built, and
-publishes them with `SHA256SUMS` on the GitHub release.
-
-## Transparency & Sponsorship
-
-ruvi-mcp is built with the same rules as Ruvi: `unsafe` forbidden, files under
-500 lines, `clippy::pedantic` and tests against the real binary. If it saves
-you time, consider supporting development via
-**[GitHub Sponsors](https://github.com/sponsors/Rue0612)**.
+[![Sponsor @Rue0612 on GitHub Sponsors](https://img.shields.io/badge/Sponsor-%40Rue0612-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/Rue0612)
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
-[MIT license](LICENSE-MIT), at your option.
+[Apache-2.0](./LICENSE-APACHE) or [MIT](./LICENSE-MIT), at your option.
