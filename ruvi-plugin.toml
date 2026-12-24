@@ -21,7 +21,13 @@ x86_64-macos  = "ruvi-mcp-x86_64-macos.gz"
 aarch64-macos = "ruvi-mcp-aarch64-macos.gz"
 
 [activation]
-commands = [{ name = "Mcp", desc = "Start the MCP bridge and show how to connect an agent" }]
+commands = [{ name = "Mcp", desc = "Open the MCP bridge status panel", args = [
+  { name = "status", desc = "Open the MCP bridge status panel" },
+  { name = "setup", desc = "Open a copyable MCP setup guide tab" },
+  { name = "start", desc = "Start or retry the MCP socket listener" },
+  { name = "stop", desc = "Stop the MCP socket listener" },
+  { name = "disconnect", desc = "Disconnect all active MCP clients" },
+] }]
 startup  = false
 
 [permissions]

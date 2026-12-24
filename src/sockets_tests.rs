@@ -111,3 +111,43 @@ fn remove_stale_leaves_regular_files_and_symlinks_untouched() {
     assert!(fs::symlink_metadata(&link).is_ok());
     assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
 }
+
+#[test]
+fn new_socket_path_uses_compact_unique_names_with_expected_extensions() {
+    let dir = Path::new("/tmp/ruvi/sockets");
+    let first = new_socket_path(dir);
+    let second = new_socket_path(dir);
+    assert_ne!(first, second);
+    assert_eq!(first.extension().and_then(|e| e.to_str()), Some("sock"));
+    assert_eq!(
+        info_path(&first).extension().and_then(|e| e.to_str()),
+        Some("json")
+    );
+    let name = first.file_name().unwrap().to_str().unwrap();
+    // Previous 19-digit nanosecond format was 24 bytes (`<19 digits>.sock`).
+    assert!(
+        name.len() < 20,
+        "expected compact socket filename shorter than nanosecond format, got {name}"
+    );
+    assert_eq!(name.len(), COMPACT_ID_LEN + 1 + SOCKET_EXT.len());
+}
+
+#[test]
+fn format_bind_error_explains_path_length_limit_and_xdg_workaround() {
+    let long_socket = PathBuf::from(format!("/tmp/{}/abc12345.sock", "a".repeat(120)));
+    let err = io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "path must be shorter than SUN_LEN",
+    );
+    assert!(is_path_too_long(&long_socket, &err));
+    let message = format_bind_error(&long_socket, &err);
+    assert!(message.contains("$XDG_DATA_HOME"), "{message}");
+    assert!(message.contains(":Mcp start"), "{message}");
+    assert!(message.contains("`r`"), "{message}");
+
+    let other_err = io::Error::new(io::ErrorKind::PermissionDenied, "permission denied");
+    let short_socket = PathBuf::from("/tmp/abc12345.sock");
+    assert!(!is_path_too_long(&short_socket, &other_err));
+    let other_msg = format_bind_error(&short_socket, &other_err);
+    assert!(other_msg.contains("permission denied"), "{other_msg}");
+}

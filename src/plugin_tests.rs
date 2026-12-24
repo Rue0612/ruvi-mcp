@@ -1,11 +1,18 @@
 //! The plugin's answers to Ruvi's life-cycle messages.
 
+use std::fs;
 use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use super::*;
+use crate::listener::{AcceptContext, MAX_MCP_CONNECTIONS, accept_loop, harden_socket};
+use crate::peer::PeerCheck;
 
 fn plugin() -> (Plugin, mpsc::Receiver<Value>) {
     let (tx, rx) = mpsc::sync_channel(HOST_CHANNEL_CAPACITY);
@@ -55,7 +62,7 @@ fn without_listen_local_the_plugin_does_not_listen_and_says_why() {
         "warning must reference ADR-0023 table syntax: {warning}"
     );
     assert!(plugin.socket.is_none());
-    assert!(plugin.status.contains("listen-local"));
+    assert!(plugin.snapshot().summary().contains("listen-local"));
 }
 
 #[test]
@@ -100,6 +107,7 @@ fn accept_loop_enforces_connection_cap_and_releases_permits() {
         host: Host::new(tx),
         session,
         reviews: Reviews::default(),
+        connections: Connections::new(),
     };
     let handle = thread::spawn(move || {
         accept_loop(&listener, &ctx);
@@ -152,4 +160,153 @@ fn accept_loop_enforces_connection_cap_and_releases_permits() {
     let _ = UnixStream::connect(&sock_path);
     drop(held);
     let _ = handle.join();
+}
+
+fn recv_request(rx: &mpsc::Receiver<Value>, expected_method: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let msg = rx
+            .recv_timeout(remaining)
+            .unwrap_or_else(|_| panic!("timed out waiting for {expected_method}"));
+        if msg.get("method").and_then(Value::as_str) == Some(expected_method) {
+            return msg;
+        }
+    }
+}
+
+fn init_with_grants(plugin: &mut Plugin, rx: &mpsc::Receiver<Value>, data_dir: &Path, root: &Path) {
+    let granted: Vec<&str> = REQUIRED_GRANTS.to_vec();
+    plugin.handle(&json!({ "id": 1, "method": "initialize", "params": {
+        "protocolVersion": 1, "granted": granted, "dataDir": data_dir, "root": root } }));
+    let _ = rx.recv().unwrap();
+    plugin.handle(&json!({ "method": "initialized" }));
+}
+
+#[test]
+fn mcp_subcommands_open_panel_setup_tab_and_control_listener() {
+    let (mut plugin, rx) = plugin();
+    let data = tempfile::tempdir_in("/tmp").unwrap();
+    init_with_grants(&mut plugin, &rx, data.path(), data.path());
+
+    // `:Mcp` opens the floating status panel.
+    plugin.handle(
+        &json!({ "id": 10, "method": "command/run", "params": { "name": "Mcp", "args": "" } }),
+    );
+    let open_req = recv_request(&rx, methods::UI_OPEN);
+    assert_eq!(open_req["params"]["kind"], "float");
+    assert_eq!(open_req["params"]["title"], "MCP Bridge");
+    plugin.handle(&json!({ "id": open_req["id"], "result": { "view": 42 } }));
+
+    // `:Mcp status` updates the already-open panel.
+    plugin.handle(&json!({ "id": 11, "method": "command/run", "params": { "name": "Mcp", "args": "status" } }));
+    let update_req = recv_request(&rx, methods::UI_UPDATE);
+    assert_eq!(update_req["params"]["view"], 42);
+    plugin.handle(&json!({ "id": update_req["id"], "result": null }));
+
+    // `:Mcp setup` closes the panel and opens a read-only transcript tab.
+    plugin.handle(
+        &json!({ "id": 12, "method": "command/run", "params": { "name": "Mcp", "args": "setup" } }),
+    );
+    let close_req = recv_request(&rx, methods::UI_CLOSE);
+    assert_eq!(close_req["params"]["view"], 42);
+    plugin.handle(&json!({ "id": close_req["id"], "result": null }));
+
+    let tab_req = recv_request(&rx, methods::TAB_OPEN);
+    assert_eq!(tab_req["params"]["transcript"], true);
+    plugin.handle(&json!({ "id": tab_req["id"], "result": { "tab": 7, "buffer": 99 } }));
+
+    let stream_open = recv_request(&rx, methods::EDITOR_STREAM_OPEN);
+    assert_eq!(stream_open["params"]["buffer"], 99);
+    plugin.handle(&json!({ "id": stream_open["id"], "result": { "stream": 5 } }));
+
+    let stream_write = recv_request(&rx, methods::EDITOR_STREAM_WRITE);
+    let written = stream_write["params"]["text"].as_str().unwrap();
+    assert!(written.contains("\"mcpServers\""));
+    assert!(written.contains("claude mcp add ruvi --"));
+    plugin.handle(&json!({ "id": stream_write["id"], "result": null }));
+
+    let stream_close = recv_request(&rx, methods::EDITOR_STREAM_CLOSE);
+    assert_eq!(stream_close["params"]["cancel"], false);
+    plugin.handle(&json!({ "id": stream_close["id"], "result": null }));
+
+    // `:Mcp stop` stops the listener and removes the socket; `:Mcp start` starts it again.
+    let first_socket = plugin.socket.clone().expect("listening");
+    plugin.handle(
+        &json!({ "id": 13, "method": "command/run", "params": { "name": "Mcp", "args": "stop" } }),
+    );
+    assert!(plugin.socket.is_none());
+    assert!(!first_socket.exists());
+    assert_eq!(plugin.bridge_state(), BridgeState::Stopped);
+
+    plugin.handle(
+        &json!({ "id": 14, "method": "command/run", "params": { "name": "Mcp", "args": "start" } }),
+    );
+    assert!(plugin.socket.is_some());
+    assert!(matches!(plugin.bridge_state(), BridgeState::Listening(_)));
+
+    // Unknown subcommand returns INVALID_PARAMS.
+    plugin.handle(
+        &json!({ "id": 15, "method": "command/run", "params": { "name": "Mcp", "args": "bogus" } }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let msg = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if msg.get("id") == Some(&json!(15)) {
+            assert_eq!(msg["error"]["code"], INVALID_PARAMS);
+            break;
+        }
+    }
+
+    plugin.shutdown_all();
+    plugin.host.close();
+}
+
+#[test]
+fn retry_after_failed_listen_succeeds_without_restart() {
+    let (mut plugin, rx) = plugin();
+    let data = tempfile::tempdir_in("/tmp").unwrap();
+    // Block `sockets` directory creation with a regular file.
+    let blocker = data.path().join(sockets::SOCKETS_DIR);
+    fs::write(&blocker, "not a directory").unwrap();
+
+    init_with_grants(&mut plugin, &rx, data.path(), data.path());
+    assert!(plugin.socket.is_none());
+    assert!(matches!(plugin.bridge_state(), BridgeState::Error(_)));
+
+    // Clear the blocker and retry via panel `r` (`start`) action.
+    fs::remove_file(&blocker).unwrap();
+    plugin.handle(&json!({ "method": "ui/key", "params": { "view": 1, "action": "start" } }));
+    assert!(plugin.socket.is_some());
+    assert!(matches!(plugin.bridge_state(), BridgeState::Listening(_)));
+
+    plugin.shutdown_all();
+    plugin.host.close();
+}
+
+#[test]
+fn long_data_dir_reports_xdg_data_home_guidance() {
+    let (mut plugin, rx) = plugin();
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let deep = tmp
+        .path()
+        .join("a".repeat(40))
+        .join("b".repeat(40))
+        .join("c".repeat(40));
+    fs::create_dir_all(&deep).unwrap();
+
+    init_with_grants(&mut plugin, &rx, &deep, tmp.path());
+    assert!(plugin.socket.is_none());
+    match plugin.bridge_state() {
+        BridgeState::Error(msg) => {
+            assert!(msg.contains("$XDG_DATA_HOME"), "{msg}");
+            assert!(msg.contains(":Mcp start"), "{msg}");
+        }
+        other => panic!("expected path-length Error state, got {other:?}"),
+    }
+
+    plugin.shutdown_all();
+    plugin.host.close();
 }

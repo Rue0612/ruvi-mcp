@@ -6,7 +6,9 @@
 //! connect. The relay picks the bridge whose project contains its working
 //! directory.
 
+use std::collections::hash_map::RandomState;
 use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -27,8 +29,19 @@ pub const PRIVATE_FILE_MODE: u32 = 0o600;
 const SOCKET_EXT: &str = "sock";
 const INFO_EXT: &str = "json";
 const MAX_TEMP_ATTEMPTS: u32 = 16;
+/// Length of the compact base36 socket identifier (`8` chars = ~41 bits of entropy).
+const COMPACT_ID_LEN: usize = 8;
+/// Base36 alphabet for compact, filesystem-safe socket identifiers.
+const BASE36: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+/// OS `sun_path` buffer length (including trailing NUL byte).
+#[cfg(target_os = "macos")]
+pub const MAX_SOCKET_PATH_BYTES: usize = 104;
+/// OS `sun_path` buffer length (including trailing NUL byte).
+#[cfg(not(target_os = "macos"))]
+pub const MAX_SOCKET_PATH_BYTES: usize = 108;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static SOCKET_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// What `<id>.json` records about one bridge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,14 +81,65 @@ fn ensure_real_dir(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-/// A new, unique socket path in `dir` (by the current time in nanoseconds;
-/// process ids repeat inside the sandbox's own PID namespace).
+/// A new, compact, unique socket path in `dir`.
+///
+/// Uses an 8-character base36 identifier derived from OS randomness, time, and
+/// a monotonic counter rather than a 19-digit nanosecond timestamp (process ids
+/// repeat inside the sandbox's own PID namespace, and Unix socket paths have a
+/// tight OS byte limit).
 #[must_use]
 pub fn new_socket_path(dir: &Path) -> PathBuf {
+    let id = compact_unique_id();
+    dir.join(format!("{id}.{SOCKET_EXT}"))
+}
+
+fn compact_unique_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    dir.join(format!("{nanos}.{SOCKET_EXT}"))
+    let seq = SOCKET_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u128(nanos);
+    hasher.write_u64(seq);
+    hasher.write_u32(std::process::id());
+    let mut value = hasher.finish();
+    let mut chars = [b'0'; COMPACT_ID_LEN];
+    for slot in chars.iter_mut().rev() {
+        let digit = usize::try_from(value % 36).unwrap_or(0);
+        *slot = BASE36[digit];
+        value /= 36;
+    }
+    String::from_utf8_lossy(&chars).into_owned()
+}
+
+/// Returns `true` when binding `socket` failed because the path exceeds the OS
+/// Unix domain socket length limit (`SUN_LEN`).
+#[must_use]
+pub fn is_path_too_long(socket: &Path, err: &io::Error) -> bool {
+    let path_len = socket.as_os_str().as_encoded_bytes().len();
+    if path_len >= MAX_SOCKET_PATH_BYTES {
+        return true;
+    }
+    let text = err.to_string();
+    (err.kind() == io::ErrorKind::InvalidInput && text.contains("SUN_LEN"))
+        || text.to_ascii_lowercase().contains("too long")
+}
+
+/// Formats a Unix socket bind error with plain-language `$XDG_DATA_HOME`
+/// recovery guidance when the OS path-length limit is exceeded.
+#[must_use]
+pub fn format_bind_error(socket: &Path, err: &io::Error) -> String {
+    if is_path_too_long(socket, err) {
+        let len = socket.as_os_str().as_encoded_bytes().len();
+        let max_usable = MAX_SOCKET_PATH_BYTES - 1;
+        return format!(
+            "socket path is too long ({len} bytes; OS limit is {max_usable} bytes, \
+             108 on Linux / 104 on macOS including NUL). \
+             Set a shorter $XDG_DATA_HOME (for example, $HOME/.local/share) \
+             and retry with `r` or `:Mcp start`."
+        );
+    }
+    format!("cannot listen: {err}")
 }
 
 /// The info file that goes with `socket`.

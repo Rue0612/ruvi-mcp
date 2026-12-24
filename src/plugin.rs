@@ -2,37 +2,33 @@
 //! Once initialized, the plugin listens on its Unix socket and serves one
 //! MCP session per agent that connects (through `ruvi-mcp connect`).
 
-use std::fs;
 use std::io::{self, BufReader};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::PathBuf;
 use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 
 use ruvi_plugin_sdk::framing::{read_message, write_message};
 use ruvi_plugin_sdk::host::{Host, HostError};
 use serde_json::{Value, json};
 
-use crate::bridge::{Bridge, Session};
-use crate::peer::PeerCheck;
+use crate::bridge::Session;
+use crate::connections::Connections;
+use crate::listener::{self, ListenerHandle};
+use crate::panel::{BridgeState, PanelSnapshot, UiWorker, actions, build_setup_transcript};
 use crate::protocol::{
-    CommandRunParams, InitializeParams, METHOD_NOT_FOUND, NotifyParams, PROTOCOL_VERSION,
-    REQUIRED_GRANTS, ReviewResolved, methods,
+    CommandRunParams, INVALID_PARAMS, InitializeParams, METHOD_NOT_FOUND, PROTOCOL_VERSION,
+    REQUIRED_GRANTS, ReviewResolved, UiKeyParams, ViewRef, methods,
 };
 use crate::reviews::Reviews;
-use crate::sockets::{self, SocketInfo};
+use crate::sockets;
 
 /// The grant that lets the plugin create its socket.
 const LISTEN_GRANT: &str = "listen-local";
-/// The grant `ui/notify` needs; without it, messages go to Ruvi's log.
+/// The grant UI calls (`ui/open`, `ui/notify`, `tab/open`) need.
 const UI_GRANT: &str = "ui";
 /// Bounded queue capacity for outgoing JSON-RPC messages to Ruvi.
 const HOST_CHANNEL_CAPACITY: usize = 256;
-/// Maximum number of concurrent MCP agent connections served by one bridge.
-const MAX_MCP_CONNECTIONS: usize = 16;
 
 /// Runs the plugin until Ruvi sends `exit` or closes stdin.
 pub fn run() -> io::Result<()> {
@@ -58,7 +54,7 @@ pub fn run() -> io::Result<()> {
             break;
         }
     }
-    plugin.stop();
+    plugin.shutdown_all();
     host.close();
     drop(host);
     let _ = writer.join();
@@ -71,31 +67,44 @@ enum Flow {
     Exit,
 }
 
-struct ListenerHandle {
-    stop_flag: Arc<AtomicBool>,
-    thread: JoinHandle<()>,
-}
-
 struct Plugin {
     host: Host,
+    ui: UiWorker,
     reviews: Reviews,
+    connections: Connections,
+    state: Arc<Mutex<BridgeState>>,
+    exe_path: Arc<str>,
     session: Option<Session>,
     granted: Vec<String>,
     socket: Option<PathBuf>,
     listener: Option<ListenerHandle>,
-    status: String,
 }
 
 impl Plugin {
     fn new(host: Host) -> Self {
+        let ui = UiWorker::spawn(host.clone());
+        let state = Arc::new(Mutex::new(BridgeState::Starting));
+        let connections = Connections::new();
+        let exe_path: Arc<str> = current_exe_path().into();
+        let hook_state = Arc::clone(&state);
+        let hook_connections = connections.clone();
+        let hook_ui = ui.clone();
+        let hook_exe = Arc::clone(&exe_path);
+        connections.set_on_change(Arc::new(move || {
+            let snapshot = snapshot_from(&hook_state, &hook_connections, &hook_exe);
+            hook_ui.refresh_if_open(snapshot);
+        }));
         Self {
             host,
+            ui,
             reviews: Reviews::default(),
+            connections,
+            state,
+            exe_path,
             session: None,
             granted: Vec::new(),
             socket: None,
             listener: None,
-            status: "not initialized yet".to_owned(),
         }
     }
 
@@ -124,20 +133,23 @@ impl Plugin {
             methods::INITIALIZE => {
                 let params: InitializeParams =
                     serde_json::from_value(params).map_err(|err| HostError {
-                        code: crate::protocol::INVALID_PARAMS,
+                        code: INVALID_PARAMS,
                         message: err.to_string(),
                     })?;
                 self.initialize(params);
                 Ok(json!({ "protocolVersion": PROTOCOL_VERSION, "subscribe": [] }))
             }
             methods::SHUTDOWN => {
-                self.stop();
+                self.shutdown_all();
                 Ok(Value::Null)
             }
             methods::COMMAND_RUN => {
-                if let Ok(run) = serde_json::from_value::<CommandRunParams>(params) {
-                    self.tell_user("info", &format!(":{}: {}", run.name, self.status));
-                }
+                let run: CommandRunParams =
+                    serde_json::from_value(params).map_err(|err| HostError {
+                        code: INVALID_PARAMS,
+                        message: err.to_string(),
+                    })?;
+                self.run_command(&run)?;
                 Ok(Value::Null)
             }
             _ => Err(HostError {
@@ -149,8 +161,16 @@ impl Plugin {
 
     fn notification(&mut self, method: &str, params: Value) -> Flow {
         match method {
-            methods::INITIALIZED => self.start(),
+            methods::INITIALIZED => self.start_on_init(),
             methods::EXIT => return Flow::Exit,
+            methods::UI_KEY => match serde_json::from_value::<UiKeyParams>(params) {
+                Ok(key) => self.handle_panel_action(&key.action),
+                Err(err) => eprintln!("ruvi-mcp: bad ui/key: {err}"),
+            },
+            methods::UI_CLOSED => match serde_json::from_value::<ViewRef>(params) {
+                Ok(closed) => self.ui.note_closed(closed.view),
+                Err(err) => eprintln!("ruvi-mcp: bad ui/closed: {err}"),
+            },
             methods::REVIEW_RESOLVED => match serde_json::from_value::<ReviewResolved>(params) {
                 Ok(resolved) => self.reviews.resolve(resolved),
                 Err(err) => eprintln!("ruvi-mcp: bad review/resolved: {err}"),
@@ -174,11 +194,97 @@ impl Plugin {
         });
     }
 
-    /// Starts listening, once Ruvi may be called.
-    fn start(&mut self) {
-        let Some(session) = self.session.clone() else {
+    fn run_command(&mut self, run: &CommandRunParams) -> Result<(), HostError> {
+        let subcommand = run.args.trim();
+        match subcommand {
+            "" | "status" => self.open_status_panel(),
+            "setup" => self.open_setup_tab(),
+            "start" => {
+                let message = self.start_listener(false);
+                let level = if matches!(self.bridge_state(), BridgeState::Error(_)) {
+                    "error"
+                } else {
+                    "info"
+                };
+                self.tell_user(level, &format!(":{}: {message}", run.name));
+            }
+            "stop" => {
+                let stopped = self.stop_listener();
+                let msg = if stopped {
+                    "listener stopped"
+                } else {
+                    "listener is already stopped"
+                };
+                self.tell_user("info", &format!(":{}: {msg}", run.name));
+            }
+            "disconnect" => {
+                let count = self.disconnect_clients();
+                let msg = if count == 0 {
+                    "no active clients to disconnect".to_owned()
+                } else {
+                    format!("disconnected {count} active client(s)")
+                };
+                self.tell_user("info", &format!(":{}: {msg}", run.name));
+            }
+            other => {
+                return Err(HostError {
+                    code: INVALID_PARAMS,
+                    message: format!(
+                        "unknown :{} subcommand `{other}` (expected: status, setup, start, stop, disconnect)",
+                        run.name
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_panel_action(&mut self, action: &str) {
+        match action {
+            actions::SETUP => self.open_setup_tab(),
+            actions::START => {
+                let _ = self.start_listener(false);
+            }
+            actions::STOP => {
+                let _ = self.stop_listener();
+            }
+            actions::DISCONNECT => {
+                let _ = self.disconnect_clients();
+            }
+            _ => {}
+        }
+    }
+
+    fn open_status_panel(&self) {
+        let snapshot = self.snapshot();
+        if !self.has_ui_grant() {
+            self.log("info", &snapshot.summary());
+            return;
+        }
+        self.ui.open_or_update(snapshot);
+    }
+
+    fn open_setup_tab(&self) {
+        let snapshot = self.snapshot();
+        if !self.has_ui_grant() {
+            self.log("warn", "cannot open setup tab: `ui` grant is not allowed");
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
             return;
         };
+        let root = session
+            .root
+            .as_ref()
+            .unwrap_or(&session.data_dir)
+            .display()
+            .to_string();
+        let text = build_setup_transcript(&snapshot);
+        self.ui.open_setup(root, text);
+    }
+
+    /// Starts listening once Ruvi finishes initialization.
+    fn start_on_init(&mut self) {
         let missing: Vec<&str> = REQUIRED_GRANTS
             .iter()
             .copied()
@@ -193,167 +299,142 @@ impl Plugin {
                 ),
             );
         }
-        if missing.contains(&LISTEN_GRANT) {
-            self.status = format!("not listening: {LISTEN_GRANT} is not allowed");
-            return;
+        let message = self.start_listener(true);
+        if matches!(self.bridge_state(), BridgeState::Error(_))
+            && self.granted.iter().any(|g| g == LISTEN_GRANT)
+        {
+            self.tell_user("error", &message);
         }
-        match self.listen(&session) {
-            Ok(socket) => {
-                let exe = std::env::current_exe()
-                    .map_or_else(|_| "ruvi-mcp".into(), |p| p.display().to_string());
-                self.status = format!(
-                    "listening on {}. Register it once with: claude mcp add ruvi -- {exe} connect",
-                    socket.display()
-                );
-                self.socket = Some(socket);
+    }
+
+    /// Starts or retries the Unix socket listener. Returns a human-readable
+    /// status message describing the outcome.
+    fn start_listener(&mut self, is_init: bool) -> String {
+        if let Some(socket) = self.socket.as_ref()
+            && self.listener.is_some()
+        {
+            return format!("already listening on {}", socket.display());
+        }
+        let Some(session) = self.session.clone() else {
+            let msg = "not initialized yet".to_owned();
+            self.set_state(BridgeState::Error(msg.clone()));
+            return msg;
+        };
+        if !self.granted.iter().any(|g| g == LISTEN_GRANT) {
+            let msg = format!("not listening: {LISTEN_GRANT} is not allowed");
+            self.set_state(BridgeState::Error(msg.clone()));
+            return msg;
+        }
+        match listener::start_listener(
+            self.host.clone(),
+            &session,
+            self.reviews.clone(),
+            self.connections.clone(),
+        ) {
+            Ok((socket, handle)) => {
+                let msg = format!("listening on {}", socket.display());
+                self.listener = Some(handle);
+                self.socket = Some(socket.clone());
+                self.set_state(BridgeState::Listening(socket));
+                msg
             }
-            Err(err) => {
-                self.status = format!("cannot listen: {err}");
-                self.tell_user("error", &self.status.clone());
+            Err(msg) => {
+                self.set_state(BridgeState::Error(msg.clone()));
+                if !is_init {
+                    self.refresh_panel();
+                }
+                msg
             }
         }
     }
 
-    fn listen(&mut self, session: &Session) -> io::Result<PathBuf> {
-        let dir = sockets::sockets_dir(&session.data_dir)?;
-        sockets::remove_stale(&dir);
-        let socket = sockets::new_socket_path(&dir);
-        let listener = UnixListener::bind(&socket)?;
-        let peers = match harden_socket(&socket).and_then(PeerCheck::new) {
-            Ok(peers) => peers,
-            Err(err) => {
-                sockets::remove(&socket);
-                return Err(err);
-            }
-        };
-        let root = session
-            .root
-            .clone()
-            .unwrap_or_else(|| session.data_dir.clone());
-        if let Err(err) = sockets::write_info(&socket, &SocketInfo { root }) {
-            sockets::remove(&socket);
-            return Err(err);
-        }
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let ctx = AcceptContext {
-            peers,
-            stop_flag: Arc::clone(&stop_flag),
-            host: self.host.clone(),
-            session: session.clone(),
-            reviews: self.reviews.clone(),
-        };
-        let thread = thread::spawn(move || {
-            accept_loop(&listener, &ctx);
-        });
-        self.listener = Some(ListenerHandle { stop_flag, thread });
-        Ok(socket)
-    }
-
-    fn stop(&mut self) {
-        self.reviews.cancel_all();
+    /// Stops the listener and removes the socket file, returning `true` if a
+    /// listener was running.
+    fn stop_listener(&mut self) -> bool {
+        let was_running = self.listener.is_some() || self.socket.is_some();
         if let Some(listener) = self.listener.take() {
-            listener.stop_flag.store(true, Ordering::Release);
-            if let Some(socket) = self.socket.as_ref() {
-                // Wake the blocking `accept()` immediately without polling.
-                let _ = UnixStream::connect(socket);
-            }
-            let _ = listener.thread.join();
+            listener.stop(self.socket.as_deref());
         }
         if let Some(socket) = self.socket.take() {
             sockets::remove(&socket);
         }
+        self.set_state(BridgeState::Stopped);
+        was_running
+    }
+
+    /// Closes every active MCP agent connection and cancels pending reviews.
+    fn disconnect_clients(&mut self) -> usize {
+        self.reviews.cancel_all();
+        let count = self.connections.disconnect_all();
+        if count == 0 {
+            self.refresh_panel();
+        }
+        count
+    }
+
+    /// Stops the listener and disconnects every active client during shutdown.
+    fn shutdown_all(&mut self) {
+        self.reviews.cancel_all();
+        let _ = self.connections.disconnect_all();
+        let _ = self.stop_listener();
+    }
+
+    fn has_ui_grant(&self) -> bool {
+        self.granted.iter().any(|g| g == UI_GRANT)
+    }
+
+    fn bridge_state(&self) -> BridgeState {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_state(&self, new_state: BridgeState) {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = new_state;
+        self.refresh_panel();
+    }
+
+    fn snapshot(&self) -> PanelSnapshot {
+        snapshot_from(&self.state, &self.connections, &self.exe_path)
+    }
+
+    fn refresh_panel(&self) {
+        if self.has_ui_grant() {
+            self.ui.refresh_if_open(self.snapshot());
+        }
+    }
+
+    fn log(&self, level: &str, message: &str) {
+        self.host
+            .notify(methods::LOG, &json!({ "message": message, "level": level }));
     }
 
     /// Shows `message` in Ruvi, or logs it when the plugin may not.
     fn tell_user(&self, level: &str, message: &str) {
-        if !self.granted.iter().any(|g| g == UI_GRANT) {
-            self.host
-                .notify(methods::LOG, &json!({ "message": message, "level": level }));
+        if !self.has_ui_grant() {
+            self.log(level, message);
             return;
         }
-        let host = self.host.clone();
-        let params = NotifyParams {
-            message: message.to_owned(),
-            level: level.to_owned(),
-        };
-        thread::spawn(move || {
-            if let Err(err) = host.request::<_, Value>(methods::UI_NOTIFY, &params) {
-                eprintln!("ruvi-mcp: cannot show a message: {err}");
-            }
-        });
+        self.ui.notify(level, message);
     }
 }
 
-struct AcceptContext {
-    peers: PeerCheck,
-    stop_flag: Arc<AtomicBool>,
-    host: Host,
-    session: Session,
-    reviews: Reviews,
-}
-
-/// Leaves the socket to its owner alone and returns the owner's uid.
-fn harden_socket(socket: &Path) -> io::Result<u32> {
-    fs::set_permissions(socket, fs::Permissions::from_mode(sockets::SOCKET_MODE))?;
-    Ok(fs::metadata(socket)?.uid())
-}
-
-/// Serves every same-user agent that connects, up to [`MAX_MCP_CONNECTIONS`]
-/// concurrent sessions, each in its own OS thread.
-fn accept_loop(listener: &UnixListener, ctx: &AcceptContext) {
-    let active = Arc::new(AtomicUsize::new(0));
-    loop {
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
-            Err(err) => {
-                if ctx.stop_flag.load(Ordering::Acquire) {
-                    break;
-                }
-                eprintln!("ruvi-mcp: accept failed: {err}");
-                continue;
-            }
-        };
-        if ctx.stop_flag.load(Ordering::Acquire) {
-            break;
-        }
-        let stream = match ctx.peers.verify(stream) {
-            Ok(stream) => stream,
-            Err(err) => {
-                eprintln!("ruvi-mcp: connection refused: {err}");
-                continue;
-            }
-        };
-        if !try_acquire_connection(&active, MAX_MCP_CONNECTIONS) {
-            eprintln!("ruvi-mcp: rejecting connection: at limit of {MAX_MCP_CONNECTIONS} clients");
-            continue;
-        }
-        let bridge = Bridge::new(ctx.host.clone(), ctx.session.clone(), ctx.reviews.clone());
-        let active = Arc::clone(&active);
-        thread::spawn(move || {
-            if let Err(err) = bridge.serve(stream) {
-                eprintln!("ruvi-mcp: agent connection ended: {err}");
-            }
-            active.fetch_sub(1, Ordering::AcqRel);
-        });
+fn snapshot_from(
+    state: &Arc<Mutex<BridgeState>>,
+    connections: &Connections,
+    exe_path: &Arc<str>,
+) -> PanelSnapshot {
+    let state = state.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    PanelSnapshot {
+        state,
+        clients: connections.snapshot(),
+        exe_path: exe_path.to_string(),
     }
 }
 
-fn try_acquire_connection(active: &AtomicUsize, limit: usize) -> bool {
-    let mut current = active.load(Ordering::Acquire);
-    loop {
-        if current >= limit {
-            return false;
-        }
-        match active.compare_exchange_weak(
-            current,
-            current + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(observed) => current = observed,
-        }
-    }
+fn current_exe_path() -> String {
+    std::env::current_exe().map_or_else(|_| "ruvi-mcp".to_owned(), |p| p.display().to_string())
 }
 
 #[cfg(test)]

@@ -293,3 +293,119 @@ fn path_escape_and_data_dir_are_blocked_by_bridge() {
     agent.close();
     ruvi.stop();
 }
+
+#[test]
+fn mcp_panel_tracks_clients_disconnects_and_opens_setup_tab() {
+    let dirs = dirs();
+    let mut ruvi = FakeRuvi::start();
+    ruvi.initialize(&dirs.data, &dirs.root);
+    let socket = wait_for_socket(&dirs.data.join("sockets"));
+    let sock_name = socket.file_name().unwrap().to_str().unwrap();
+    assert!(
+        sock_name.len() < 20,
+        "expected compact socket name, got {sock_name}"
+    );
+
+    let agent = connect(&mut ruvi, &dirs, &dirs.root);
+
+    // Run `:Mcp` to open the floating status panel.
+    ruvi.send(&json!({
+        "jsonrpc": "2.0", "id": 50, "method": "command/run",
+        "params": { "name": "Mcp", "args": "" }
+    }));
+    let mut saw_cmd_reply = false;
+    let open = loop {
+        let msg = ruvi.recv();
+        if msg.get("id") == Some(&json!(50)) {
+            assert_eq!(msg["result"], json!(null));
+            saw_cmd_reply = true;
+            continue;
+        }
+        if msg.get("method") == Some(&json!("ui/open")) {
+            break msg;
+        }
+    };
+    if !saw_cmd_reply {
+        let reply = ruvi.recv();
+        assert_eq!(reply["id"], 50);
+        assert_eq!(reply["result"], json!(null));
+    }
+    assert_eq!(open["params"]["kind"], "float");
+    let rendered = open["params"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            line.as_array()
+                .unwrap()
+                .iter()
+                .map(|span| span["text"].as_str().unwrap())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("listening"), "{rendered}");
+    assert!(
+        rendered.contains(&socket.display().to_string()),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Clients: 1"), "{rendered}");
+    assert!(rendered.contains("test-agent 1.0"), "{rendered}");
+    ruvi.answer(&open, &json!({ "view": 3 }));
+
+    // Press `d` in the panel to disconnect all active clients.
+    ruvi.send(&json!({
+        "jsonrpc": "2.0", "method": "ui/key",
+        "params": { "view": 3, "action": "disconnect" }
+    }));
+    let updated = ruvi.expect_request("ui/update");
+    assert_eq!(updated["params"]["view"], 3);
+    let updated_text = updated["params"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            line.as_array()
+                .unwrap()
+                .iter()
+                .map(|span| span["text"].as_str().unwrap())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(updated_text.contains("Clients: 0"), "{updated_text}");
+    ruvi.answer(&updated, &json!(null));
+
+    // Press `c` in the panel to open the copyable read-only setup tab.
+    ruvi.send(&json!({
+        "jsonrpc": "2.0", "method": "ui/key",
+        "params": { "view": 3, "action": "setup" }
+    }));
+    let closed = ruvi.expect_request("ui/close");
+    assert_eq!(closed["params"]["view"], 3);
+    ruvi.answer(&closed, &json!(null));
+
+    let tab = ruvi.expect_request("tab/open");
+    assert_eq!(tab["params"]["transcript"], true);
+    ruvi.answer(&tab, &json!({ "tab": 2, "buffer": 11 }));
+
+    let stream_open = ruvi.expect_request("editor/stream/open");
+    assert_eq!(stream_open["params"]["buffer"], 11);
+    ruvi.answer(&stream_open, &json!({ "stream": 4 }));
+
+    let stream_write = ruvi.expect_request("editor/stream/write");
+    let setup_text = stream_write["params"]["text"].as_str().unwrap();
+    assert!(setup_text.contains("\"mcpServers\""), "{setup_text}");
+    assert!(
+        setup_text.contains("claude mcp add ruvi --"),
+        "{setup_text}"
+    );
+    ruvi.answer(&stream_write, &json!(null));
+
+    let stream_close = ruvi.expect_request("editor/stream/close");
+    assert_eq!(stream_close["params"]["cancel"], false);
+    ruvi.answer(&stream_close, &json!(null));
+
+    agent.close();
+    ruvi.stop();
+}

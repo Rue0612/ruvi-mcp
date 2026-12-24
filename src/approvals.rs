@@ -42,14 +42,10 @@ fn is_unsafe_display_char(ch: char) -> bool {
         )
 }
 
-/// The question shown in Ruvi for a connecting client.
+/// Formats a sanitized client display label (`name` and optional `version`),
+/// falling back to [`FALLBACK_CLIENT_NAME`] when the sanitized name is empty.
 #[must_use]
-pub fn question(client: &str, version: &str) -> ConfirmParams {
-    let choice = |id: &str, label: &str, shortcut| ConfirmChoice {
-        id: id.to_owned(),
-        label: label.to_owned(),
-        shortcut,
-    };
+pub fn format_client_label(client: &str, version: &str) -> String {
     let mut label = sanitize_display(client);
     if label.is_empty() {
         FALLBACK_CLIENT_NAME.clone_into(&mut label);
@@ -58,6 +54,18 @@ pub fn question(client: &str, version: &str) -> ConfirmParams {
     if !version.is_empty() {
         label = format!("{label} {version}");
     }
+    label
+}
+
+/// The question shown in Ruvi for a connecting client.
+#[must_use]
+pub fn question(client: &str, version: &str) -> ConfirmParams {
+    let choice = |id: &str, label: &str, shortcut| ConfirmChoice {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        shortcut,
+    };
+    let label = format_client_label(client, version);
     ConfirmParams {
         title: "New MCP client".to_owned(),
         message: format!(
