@@ -1,0 +1,48 @@
+# Ruvi MCP Agent Guidelines
+
+Read `README.md` and `ruvi-plugin.toml` before changing an area. Code cites these rule numbers: never renumber them.
+
+## Rules
+
+1. **Permission first.** Explain and wait for approval before leaving the sandbox, using the network or installing anything.
+2. **No known CVEs.** Run `cargo deny check` after every dependency change.
+3. **Dependencies are a last resort.** Get approval first. Only well-known, maintained crates, never from git.
+4. **Review first.** Every proposed edit opens for user review in Ruvi; never write files without explicit acceptance.
+5. **Safe and local.** No `unsafe`, no telemetry, and keep `panic = "abort"` safe (no production `impl Drop` sites requiring unwinding).
+6. **Permissive licenses only,** as listed in `deny.toml`.
+7. **Clean code,** KISS and YAGNI.
+8. **No npm.** Use verified official binaries or `cargo install --locked`. Never call a system package manager.
+9. **Small files and functions.** Up to 500 and 100 lines.
+10. **Zero trust.** Treat every connecting agent as untrusted, and fail closed:
+    - Verify the peer UID on every local Unix socket connection.
+    - Ask Ruvi on every new connection; never persist or remember approved clients across sessions.
+    - Never execute shell commands and restrict file operations to the open project.
+11. **Clippy pedantic, zero warnings.** Never use a bare `allow`.
+12. **Never merge, force-push or change repository settings** without explicit approval.
+
+## Workflow
+
+- Security comes first. For any other design decision, recommend an option and wait. Ask one question at a time.
+- Fix bugs by testing hypotheses, and add a regression test.
+- Sign every commit. Hand over a PR only when CI is green.
+
+## Checks
+
+Human developers can opt in to local pre-commit checks (formatting, 500-line file-size limit, and strict Clippy) with:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+Run `./scripts/check.sh --fast` for routine checks, or `./scripts/check.sh` for full CI parity (use `--allow-missing-tools` if Rust 1.89 or `cargo-deny` is not installed locally).
+
+Individual CI gates:
+
+- `cargo fmt --all --check`
+- 500-line Rust file-size check on all tracked `.rs` files (`git ls-files '*.rs'`)
+- `cargo clippy --all-targets --locked -- -D warnings`
+- `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked --document-private-items`
+- `cargo test --locked`
+- `RUSTUP_TOOLCHAIN=1.89 cargo check --locked` (MSRV from `Cargo.toml`)
+- `cargo deny --locked check licenses bans sources` and `cargo deny --locked check advisories`
+- `cargo build --release --locked`, `./target/release/ruvi-mcp --version`, and `./target/release/ruvi-mcp --help`
