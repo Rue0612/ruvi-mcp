@@ -10,8 +10,11 @@ compile_error!("ruvi-mcp needs Unix sockets: use Linux, macOS, or WSL on Windows
 mod approvals;
 mod bridge;
 mod buffers;
+mod connections;
 mod framing;
 mod host;
+mod listener;
+mod panel;
 mod peer;
 mod plugin;
 mod protocol;

@@ -28,14 +28,23 @@ pub mod methods {
     pub const SHUTDOWN: &str = "shutdown";
     pub const EXIT: &str = "exit";
     pub const COMMAND_RUN: &str = "command/run";
+    pub const UI_KEY: &str = "ui/key";
+    pub const UI_CLOSED: &str = "ui/closed";
     pub const REVIEW_RESOLVED: &str = "review/resolved";
     pub const LOG: &str = "log";
+    pub const UI_OPEN: &str = "ui/open";
+    pub const UI_UPDATE: &str = "ui/update";
+    pub const UI_CLOSE: &str = "ui/close";
     pub const UI_NOTIFY: &str = "ui/notify";
     pub const UI_CONFIRM: &str = "ui/confirm";
+    pub const TAB_OPEN: &str = "tab/open";
     pub const EDITOR_STATE: &str = "editor/state";
     pub const EDITOR_TEXT: &str = "editor/text";
     pub const EDITOR_OPEN: &str = "editor/open";
     pub const EDITOR_DIAGNOSTICS: &str = "editor/diagnostics";
+    pub const EDITOR_STREAM_OPEN: &str = "editor/stream/open";
+    pub const EDITOR_STREAM_WRITE: &str = "editor/stream/write";
+    pub const EDITOR_STREAM_CLOSE: &str = "editor/stream/close";
     pub const REVIEW_PROPOSE: &str = "review/propose";
 }
 
@@ -219,4 +228,111 @@ pub struct ReviewResolved {
 #[derive(Clone, Debug, Deserialize)]
 pub struct CommandRunParams {
     pub name: String,
+    #[serde(default)]
+    pub args: String,
+}
+
+/// A styled text run inside a [`View`] line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub text: String,
+    pub style: String,
+}
+
+/// A single-key binding declared by a [`View`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewKey {
+    pub key: String,
+    pub action: String,
+    pub desc: String,
+}
+
+/// `ui/open` parameters and content of `ui/update`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct View {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u8>,
+    pub lines: Vec<Vec<Span>>,
+    pub list: bool,
+    pub keys: Vec<ViewKey>,
+}
+
+/// `ui/open` result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct UiOpenResult {
+    pub view: u64,
+}
+
+/// `ui/update` parameters.
+#[derive(Clone, Debug, Serialize)]
+pub struct UiUpdateParams {
+    pub view: u64,
+    #[serde(flatten)]
+    pub content: View,
+}
+
+/// `ui/close` parameters and `ui/closed` notification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewRef {
+    pub view: u64,
+}
+
+/// `ui/key` notification parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct UiKeyParams {
+    pub view: u64,
+    pub action: String,
+}
+
+/// `tab/open` parameters for a read-only transcript tab.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabOpenParams {
+    pub root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub focus: bool,
+    pub transcript: bool,
+}
+
+/// `tab/open` result.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct TabOpenResult {
+    #[allow(dead_code)]
+    pub tab: u64,
+    #[serde(default)]
+    pub buffer: Option<u64>,
+}
+
+/// `editor/stream/open` parameters.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct StreamOpenParams {
+    pub buffer: u64,
+    pub at: Position,
+}
+
+/// `editor/stream/open` result.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct StreamOpenResult {
+    pub stream: u64,
+}
+
+/// `editor/stream/write` parameters.
+#[derive(Clone, Debug, Serialize)]
+pub struct StreamWriteParams {
+    pub stream: u64,
+    pub text: String,
+}
+
+/// `editor/stream/close` parameters.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct StreamCloseParams {
+    pub stream: u64,
+    pub cancel: bool,
 }

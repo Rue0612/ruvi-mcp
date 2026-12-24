@@ -10,7 +10,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, Scope};
 use std::time::Duration;
 
@@ -91,6 +91,7 @@ pub struct Bridge {
     host: Host,
     session: Session,
     reviews: Reviews,
+    on_approve: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 impl Bridge {
@@ -100,7 +101,16 @@ impl Bridge {
             host,
             session,
             reviews,
+            on_approve: None,
         }
+    }
+
+    /// Attaches a callback invoked with the sanitized client label when the
+    /// user approves a connection.
+    #[must_use]
+    pub fn with_on_approve(mut self, hook: Arc<dyn Fn(String) + Send + Sync>) -> Self {
+        self.on_approve = Some(hook);
+        self
     }
 
     /// Serves `stream` until the agent closes it, then waits for its open
@@ -267,6 +277,12 @@ impl Bridge {
             .request(methods::UI_CONFIRM, &question)
             .map_err(|err| (INTERNAL_ERROR, format!("cannot ask the user: {err}")))?;
         if approvals::is_allowed(answer.choice.as_deref()) {
+            if let Some(hook) = &self.on_approve {
+                hook(approvals::format_client_label(
+                    &client.name,
+                    &client.version,
+                ));
+            }
             Ok(())
         } else {
             Err((
