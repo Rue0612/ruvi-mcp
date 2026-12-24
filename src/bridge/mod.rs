@@ -14,12 +14,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, Scope};
 use std::time::Duration;
 
+use ruvi_plugin_sdk::framing::MAX_MESSAGE_LEN;
+use ruvi_plugin_sdk::host::Host;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::approvals;
-use crate::framing::MAX_MESSAGE_LEN;
-use crate::host::Host;
 use crate::protocol::{
     ConfirmResult, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
     methods,

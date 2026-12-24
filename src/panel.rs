@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
+use ruvi_plugin_sdk::host::Host;
 use serde_json::{Value, json};
 
-use crate::host::Host;
 use crate::protocol::{
     NotifyParams, Position, Span, StreamCloseParams, StreamOpenParams, StreamOpenResult,
     StreamWriteParams, TabOpenParams, TabOpenResult, UiOpenResult, UiUpdateParams, View, ViewKey,

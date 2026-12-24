@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
+use ruvi_plugin_sdk::host::Host;
+
 use crate::bridge::{Bridge, Session};
 use crate::connections::Connections;
-use crate::host::Host;
 use crate::peer::PeerCheck;
 use crate::reviews::Reviews;
 use crate::sockets::{self, SocketInfo};

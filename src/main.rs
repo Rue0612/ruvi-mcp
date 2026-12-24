@@ -11,8 +11,6 @@ mod approvals;
 mod bridge;
 mod buffers;
 mod connections;
-mod framing;
-mod host;
 mod listener;
 mod panel;
 mod peer;
