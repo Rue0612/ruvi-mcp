@@ -11,11 +11,13 @@ fn only_the_allow_choice_lets_a_client_in() {
 }
 
 #[test]
-fn question_names_the_client_and_offers_allow_or_deny() {
+fn question_names_the_client_and_offers_deny_or_allow() {
     let q = question("claude-code", "2.1");
     assert!(q.message.starts_with("claude-code 2.1 wants to connect"));
     let ids: Vec<&str> = q.choices.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, [ALLOW, DENY]);
+    assert_eq!(ids, [DENY, ALLOW]);
+    let shortcuts: Vec<char> = q.choices.iter().map(|c| c.shortcut).collect();
+    assert_eq!(shortcuts, ['d', 'a']);
     assert_eq!(q.cancel_id, DENY);
 }
 
