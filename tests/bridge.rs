@@ -324,7 +324,7 @@ fn mcp_panel_tracks_clients_disconnects_and_opens_setup_tab() {
 
     let agent = connect(&mut ruvi, &dirs, &dirs.root);
 
-    // Run `:Mcp` to open the floating status panel.
+    // Run `:mcp` to open the floating status panel.
     ruvi.send(&json!({
         "jsonrpc": "2.0", "id": 50, "method": "command/run",
         "params": { "name": "Mcp", "args": "" }

@@ -9,7 +9,7 @@ Lets any **MCP agent**, like Claude Code, work with [Ruvi](https://github.com/Ru
 
 > **Early stage:** expect rough edges and breaking changes.
 
-![Demo GIF: :Mcp starts the bridge, Ruvi asks before an agent connects, the agent's edit opens in Ruvi's review view and is applied only after it is accepted](./docs/demo.gif)
+![Demo GIF: :mcp starts the bridge, Ruvi asks before an agent connects, the agent's edit opens in Ruvi's review view and is applied only after it is accepted](./docs/demo.gif)
 
 ## Why ruvi-mcp?
 
@@ -36,7 +36,7 @@ Releases have binaries for Linux and macOS, x86_64 and aarch64. On Windows, use 
 
 ## Connect an agent
 
-1. Run `:Mcp` in Ruvi. It shows the exact command for the next step.
+1. Run `:mcp` in Ruvi. It shows the exact command for the next step.
 2. Add it to your agent, once. For Claude Code:
 
    ```sh
@@ -65,7 +65,7 @@ Lines and columns start at 0, and columns count characters.
 
 - The socket is private to your user, in `~/.local/share/ruvi/plugin-data/ruvi-mcp/sockets/`, and the plugin checks the user of each connection.
 - No agent is remembered, because another program could give the same name. Approvals saved by 0.1.0 in `approved-clients.json` no longer count, and you can delete the file.
-- If `:Mcp` can't listen, your `$XDG_DATA_HOME` may be too long: a socket path fits 108 bytes on Linux and 104 on macOS.
+- If `:mcp` can't listen, your `$XDG_DATA_HOME` may be too long: a socket path fits 108 bytes on Linux and 104 on macOS.
 
 ## Development
 

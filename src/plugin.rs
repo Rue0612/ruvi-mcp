@@ -234,17 +234,18 @@ impl Plugin {
             return;
         }
         let subcommand = run.args.trim();
-        match subcommand {
+        // Commands are typed in any case (Ruvi decision 0055).
+        match subcommand.to_ascii_lowercase().as_str() {
             "" | "status" => self.open_status_panel(),
             "setup" => self.open_setup_tab(),
             "start" => self.start_and_notify(),
             "stop" => self.stop_and_notify(),
             "disconnect" => self.disconnect_and_notify(),
-            other => {
+            _ => {
                 self.tell_user(
                     Level::Error,
                     &format!(
-                        "unknown subcommand `{other}` (expected: status, setup, start, stop, disconnect)"
+                        "unknown subcommand `{subcommand}` (expected: status, setup, start, stop, disconnect)"
                     ),
                 );
             }

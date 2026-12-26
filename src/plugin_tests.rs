@@ -192,7 +192,7 @@ fn mcp_subcommands_open_panel_setup_tab_and_control_listener() {
     let data = tempfile::tempdir_in("/tmp").unwrap();
     init_with_grants(&mut plugin, &rx, data.path(), data.path());
 
-    // `:Mcp` opens the floating status panel.
+    // `:mcp` opens the floating status panel.
     plugin.handle(
         &json!({ "id": 10, "method": "command/run", "params": { "name": "Mcp", "args": "" } }),
     );
@@ -201,15 +201,15 @@ fn mcp_subcommands_open_panel_setup_tab_and_control_listener() {
     assert_eq!(open_req["params"]["title"], "MCP Bridge");
     plugin.handle(&json!({ "id": open_req["id"], "result": { "view": 42 } }));
 
-    // `:Mcp status` updates the already-open panel.
+    // `:mcp status` updates the already-open panel.
     plugin.handle(&json!({ "id": 11, "method": "command/run", "params": { "name": "Mcp", "args": "status" } }));
     let update_req = recv_request(&rx, methods::UI_UPDATE);
     assert_eq!(update_req["params"]["view"], 42);
     plugin.handle(&json!({ "id": update_req["id"], "result": null }));
 
-    // `:Mcp setup` opens a read-only transcript tab and closes the panel after success.
+    // `:mcp setup` opens a read-only transcript tab and closes the panel after success.
     plugin.handle(
-        &json!({ "id": 12, "method": "command/run", "params": { "name": "Mcp", "args": "setup" } }),
+        &json!({ "id": 12, "method": "command/run", "params": { "name": "Mcp", "args": "Setup" } }),
     );
     let tab_req = recv_request(&rx, methods::TAB_OPEN);
     assert_eq!(tab_req["params"]["transcript"], true);
@@ -233,7 +233,7 @@ fn mcp_subcommands_open_panel_setup_tab_and_control_listener() {
     assert_eq!(close_req["params"]["view"], 42);
     plugin.handle(&json!({ "id": close_req["id"], "result": null }));
 
-    // `:Mcp stop` stops the listener and removes the socket; `:Mcp start` starts it again.
+    // `:mcp stop` stops the listener and removes the socket; `:mcp start` starts it again.
     let first_socket = plugin.socket.clone().expect("listening");
     plugin.handle(
         &json!({ "id": 13, "method": "command/run", "params": { "name": "Mcp", "args": "stop" } }),
@@ -464,7 +464,7 @@ fn long_data_dir_reports_xdg_data_home_guidance() {
     match plugin.bridge_state() {
         BridgeState::Error(msg) => {
             assert!(msg.contains("$XDG_DATA_HOME"), "{msg}");
-            assert!(msg.contains(":Mcp start"), "{msg}");
+            assert!(msg.contains(":mcp start"), "{msg}");
         }
         other => panic!("expected path-length Error state, got {other:?}"),
     }
