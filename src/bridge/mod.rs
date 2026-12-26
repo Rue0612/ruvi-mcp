@@ -16,14 +16,14 @@ use std::time::Duration;
 
 use ruvi_plugin_sdk::framing::MAX_MESSAGE_LEN;
 use ruvi_plugin_sdk::host::Host;
+use ruvi_plugin_sdk::protocol::{
+    INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
+    UiConfirmResult, methods,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::approvals;
-use crate::protocol::{
-    ConfirmResult, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
-    methods,
-};
 use crate::reviews::Reviews;
 
 /// JSON-RPC version string.
@@ -272,7 +272,7 @@ impl Bridge {
     /// Asks the user whether `client` may connect.
     fn approve(&self, client: &ClientInfo) -> Result<(), (i64, String)> {
         let question = approvals::question(&client.name, &client.version);
-        let answer: ConfirmResult = self
+        let answer: UiConfirmResult = self
             .host
             .request(methods::UI_CONFIRM, &question)
             .map_err(|err| (INTERNAL_ERROR, format!("cannot ask the user: {err}")))?;
