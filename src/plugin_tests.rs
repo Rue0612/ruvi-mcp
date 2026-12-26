@@ -237,12 +237,8 @@ fn mcp_subcommands_open_panel_setup_tab_and_control_listener() {
         &json!({ "id": 13, "method": "command/run", "params": { "name": "Mcp", "args": "stop" } }),
     );
     let stop_notify = recv_request(&rx, methods::UI_NOTIFY);
-    assert!(
-        stop_notify["params"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("stopped")
-    );
+    assert_eq!(stop_notify["params"]["level"], "info");
+    assert_eq!(stop_notify["params"]["message"], "listener stopped");
     plugin.handle(&json!({ "id": stop_notify["id"], "result": null }));
     assert!(plugin.socket.is_none());
     assert!(!first_socket.exists());
@@ -252,11 +248,11 @@ fn mcp_subcommands_open_panel_setup_tab_and_control_listener() {
         &json!({ "id": 14, "method": "command/run", "params": { "name": "Mcp", "args": "start" } }),
     );
     let start_notify = recv_request(&rx, methods::UI_NOTIFY);
+    assert_eq!(start_notify["params"]["level"], "info");
+    let start_msg = start_notify["params"]["message"].as_str().unwrap();
     assert!(
-        start_notify["params"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("listening")
+        start_msg.starts_with("listening on "),
+        "expected unprefixed start message, got: {start_msg}"
     );
     plugin.handle(&json!({ "id": start_notify["id"], "result": null }));
     assert!(plugin.socket.is_some());

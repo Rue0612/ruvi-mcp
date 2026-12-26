@@ -231,15 +231,14 @@ impl Plugin {
         match subcommand {
             "" | "status" => self.open_status_panel(),
             "setup" => self.open_setup_tab(),
-            "start" => self.start_and_notify(&run.name),
-            "stop" => self.stop_and_notify(&run.name),
-            "disconnect" => self.disconnect_and_notify(&run.name),
+            "start" => self.start_and_notify(),
+            "stop" => self.stop_and_notify(),
+            "disconnect" => self.disconnect_and_notify(),
             other => {
                 self.tell_user(
                     "error",
                     &format!(
-                        ":{}: unknown subcommand `{other}` (expected: status, setup, start, stop, disconnect)",
-                        run.name
+                        "unknown subcommand `{other}` (expected: status, setup, start, stop, disconnect)"
                     ),
                 );
             }
@@ -249,34 +248,34 @@ impl Plugin {
     fn handle_panel_action(&mut self, action: &str) {
         match action {
             actions::SETUP => self.open_setup_tab(),
-            actions::START => self.start_and_notify(COMMAND_NAME),
-            actions::STOP => self.stop_and_notify(COMMAND_NAME),
-            actions::DISCONNECT => self.disconnect_and_notify(COMMAND_NAME),
+            actions::START => self.start_and_notify(),
+            actions::STOP => self.stop_and_notify(),
+            actions::DISCONNECT => self.disconnect_and_notify(),
             _ => {}
         }
     }
 
-    fn start_and_notify(&mut self, cmd_name: &str) {
+    fn start_and_notify(&mut self) {
         let message = self.start_listener(false);
         let level = if matches!(self.bridge_state(), BridgeState::Error(_)) {
             "error"
         } else {
             "info"
         };
-        self.tell_user(level, &format!(":{cmd_name}: {message}"));
+        self.tell_user(level, &message);
     }
 
-    fn stop_and_notify(&mut self, cmd_name: &str) {
+    fn stop_and_notify(&mut self) {
         let stopped = self.stop_listener();
         let msg = if stopped {
             "listener stopped"
         } else {
             "listener is already stopped"
         };
-        self.tell_user("info", &format!(":{cmd_name}: {msg}"));
+        self.tell_user("info", msg);
     }
 
-    fn disconnect_and_notify(&mut self, cmd_name: &str) {
+    fn disconnect_and_notify(&mut self) {
         let pending = self.reviews.pending_count();
         if pending > 0 && self.has_ui_grant() {
             let source = self.source.clone();
@@ -294,7 +293,7 @@ impl Plugin {
         } else {
             format!("disconnected {count} active client(s)")
         };
-        self.tell_user("info", &format!(":{cmd_name}: {msg}"));
+        self.tell_user("info", &msg);
     }
 
     fn open_status_panel(&self) {

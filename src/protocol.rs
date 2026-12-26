@@ -342,3 +342,21 @@ pub struct StreamCloseParams {
     pub stream: u64,
     pub cancel: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::TabOpenResult;
+
+    #[test]
+    fn tab_open_result_reads_tab_and_buffer() {
+        let with_buffer: TabOpenResult =
+            serde_json::from_str(r#"{"tab":7,"buffer":42}"#).expect("deserialize tab/open result");
+        assert_eq!(with_buffer.tab, 7);
+        assert_eq!(with_buffer.buffer, Some(42));
+
+        let without_buffer: TabOpenResult = serde_json::from_str(r#"{"tab":7}"#)
+            .expect("deserialize tab/open result without buffer");
+        assert_eq!(without_buffer.tab, 7);
+        assert_eq!(without_buffer.buffer, None);
+    }
+}

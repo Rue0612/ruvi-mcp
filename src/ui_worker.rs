@@ -264,7 +264,7 @@ fn handle_open_setup(
             close_panel(host, panel_view);
         }
         Err(err) => {
-            send_notify(host, "error", &format!(":Mcp setup: {err}"));
+            send_notify(host, "error", &err);
         }
     }
 }
@@ -331,24 +331,20 @@ fn handle_confirm_disconnect(
             let count = connections.disconnect_all();
             refresh_view(host, panel_view, &build_snapshot());
             let msg = if count == 0 {
-                format!(":Mcp: cancelled {pending} pending review(s)")
+                format!("cancelled {pending} pending review(s)")
             } else {
                 format!(
-                    ":Mcp: disconnected {count} active client(s); \
+                    "disconnected {count} active client(s); \
                      cancelled {pending} pending review(s)"
                 )
             };
             send_notify(host, "info", &msg);
         }
         Ok(_) => {
-            send_notify(host, "info", ":Mcp: disconnect cancelled");
+            send_notify(host, "info", "disconnect cancelled");
         }
         Err(err) => {
-            send_notify(
-                host,
-                "error",
-                &format!(":Mcp: cannot confirm disconnect: {err}"),
-            );
+            send_notify(host, "error", &format!("cannot confirm disconnect: {err}"));
         }
     }
 }
