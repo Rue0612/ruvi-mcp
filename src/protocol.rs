@@ -304,8 +304,6 @@ pub struct TabOpenParams {
 /// `tab/open` result.
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct TabOpenResult {
-    #[allow(dead_code)]
-    pub tab: u64,
     #[serde(default)]
     pub buffer: Option<u64>,
 }
@@ -335,4 +333,20 @@ pub struct StreamWriteParams {
 pub struct StreamCloseParams {
     pub stream: u64,
     pub cancel: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TabOpenResult;
+
+    #[test]
+    fn tab_open_result_ignores_tab_and_reads_buffer() {
+        let with_buffer: TabOpenResult =
+            serde_json::from_str(r#"{"tab":7,"buffer":42}"#).expect("deserialize tab/open result");
+        assert_eq!(with_buffer.buffer, Some(42));
+
+        let without_buffer: TabOpenResult = serde_json::from_str(r#"{"tab":7}"#)
+            .expect("deserialize tab/open result without buffer");
+        assert_eq!(without_buffer.buffer, None);
+    }
 }
