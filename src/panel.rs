@@ -155,8 +155,8 @@ fn push_state_lines(lines: &mut Vec<Vec<Span>>, state: &BridgeState) {
             lines.push(vec![span("Socket:  ", "muted"), span("none", "muted")]);
             lines.push(Vec::new());
             lines.push(vec![span("Error details", "error")]);
-            for chunk in wrap_text(msg, 66) {
-                lines.push(vec![span(&format!("  {chunk}"), "warn")]);
+            for line in msg.lines() {
+                lines.push(vec![span(&format!("  {line}"), "warn")]);
             }
         }
     }
@@ -226,24 +226,6 @@ fn shell_quote(path: &str) -> String {
     } else {
         format!("'{}'", path.replace('\'', "'\\''"))
     }
-}
-
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        if !current.is_empty() && current.chars().count() + 1 + word.chars().count() > width {
-            lines.push(std::mem::take(&mut current));
-        }
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        current.push_str(word);
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
 }
 
 /// Commands processed sequentially by [`UiWorker`] off the stdin reader thread.

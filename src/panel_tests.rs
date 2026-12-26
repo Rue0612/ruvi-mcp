@@ -74,6 +74,30 @@ fn status_view_shows_error_guidance_and_stopped_state() {
 }
 
 #[test]
+fn status_view_emits_long_error_details_without_hardcoded_wrapping() {
+    let long_err = "socket path /very/long/project/directory/name/exceeds/sixty-six/columns/easily; set $XDG_DATA_HOME to a shorter directory";
+    assert!(long_err.len() > 66);
+    let snapshot = PanelSnapshot {
+        state: BridgeState::Error(long_err.to_owned()),
+        clients: Vec::new(),
+        exe_path: "ruvi-mcp".to_owned(),
+    };
+    let view = build_status_view(&snapshot);
+    let expected = format!("  {long_err}");
+    let matching_lines: Vec<String> = view
+        .lines
+        .iter()
+        .map(|line| {
+            line.iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>()
+        })
+        .filter(|line| line.contains("socket path"))
+        .collect();
+    assert_eq!(matching_lines, vec![expected]);
+}
+
+#[test]
 fn setup_transcript_contains_generic_json_and_claude_command() {
     let snapshot = PanelSnapshot {
         state: BridgeState::Listening(PathBuf::from("/tmp/s/abc12345.sock")),
