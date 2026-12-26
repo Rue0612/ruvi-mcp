@@ -15,7 +15,10 @@ fn question_names_the_client_and_offers_allow_or_deny() {
     let q = question("claude-code", "2.1");
     assert!(q.message.starts_with("claude-code 2.1 wants to connect"));
     let ids: Vec<&str> = q.choices.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, [ALLOW, DENY]);
+    assert_eq!(ids, [DENY, ALLOW]);
+    // Allowing has no letter of its own: only the user's approve key.
+    assert_eq!(q.approve_id.as_deref(), Some(ALLOW));
+    assert_eq!(q.choices[1].shortcut, None);
     assert_eq!(q.cancel_id.as_deref(), Some(DENY));
 }
 
