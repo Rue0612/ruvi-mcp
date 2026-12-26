@@ -18,6 +18,7 @@ mod plugin;
 mod relay;
 mod reviews;
 mod sockets;
+mod ui_worker;
 
 use std::process::ExitCode;
 

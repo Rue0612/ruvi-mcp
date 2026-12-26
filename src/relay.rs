@@ -74,7 +74,7 @@ fn connect(args: &[String]) -> Result<UnixStream, String> {
         }
     }
     Err(format!(
-        "no running Ruvi MCP bridge for {}. Open the project in Ruvi and run :Mcp \
+        "no running Ruvi MCP bridge for {}. Open the project in Ruvi and run :mcp \
          (the plugin needs listen-local in its allow list), or name a socket with {SOCKET_FLAG} or {SOCKET_ENV}.",
         cwd.display()
     ))

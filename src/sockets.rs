@@ -136,7 +136,7 @@ pub fn format_bind_error(socket: &Path, err: &io::Error) -> String {
             "socket path is too long ({len} bytes; OS limit is {max_usable} bytes, \
              108 on Linux / 104 on macOS including NUL). \
              Set a shorter $XDG_DATA_HOME (for example, $HOME/.local/share) \
-             and retry with `r` or `:Mcp start`."
+             and retry with `r` or `:mcp start`."
         );
     }
     format!("cannot listen: {err}")

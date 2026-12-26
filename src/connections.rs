@@ -1,5 +1,5 @@
 //! Tracks active MCP agent socket connections so the status panel can list
-//! connected clients and `:Mcp disconnect` / `d` can close them immediately.
+//! connected clients and `:mcp disconnect` / `d` can close them immediately.
 
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;

@@ -74,10 +74,12 @@ pub fn question(client: &str, version: &str) -> UiConfirmParams {
         ),
         choices: vec![
             choice(DENY, "Deny", Some('d')),
+            // Its key is the user's approve key.
             choice(ALLOW, "Allow this time", None),
         ],
         cancel_id: Some(DENY.to_owned()),
         default_id: None,
+        approve_id: Some(ALLOW.to_owned()),
         chat: None,
     }
 }
