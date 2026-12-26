@@ -2,9 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
+use ruvi_plugin_sdk::protocol::{Span, Style, View, ViewKey, ViewKind};
 use serde_json::json;
 
-use crate::protocol::{Span, View, ViewKey};
 pub use crate::ui_worker::UiWorker;
 
 /// Title shown in the floating status panel border.
@@ -81,7 +81,7 @@ pub fn build_status_view(snapshot: &PanelSnapshot) -> View {
     push_setup_summary(&mut lines, &snapshot.exe_path);
 
     View {
-        kind: "float".to_owned(),
+        kind: ViewKind::Float,
         title: Some(PANEL_TITLE.to_owned()),
         width: Some(74),
         height: Some(82),
@@ -155,88 +155,125 @@ fn push_state_lines(lines: &mut Vec<Vec<Span>>, snapshot: &PanelSnapshot) {
     let degraded = !snapshot.missing_grants.is_empty();
     match &snapshot.state {
         BridgeState::Starting => {
-            lines.push(vec![span("Status:  ", "muted"), span("starting", "info")]);
-            lines.push(vec![span("Socket:  ", "muted"), span("none", "muted")]);
+            lines.push(vec![
+                span("Status:  ", Style::Muted),
+                span("starting", Style::Info),
+            ]);
+            lines.push(vec![
+                span("Socket:  ", Style::Muted),
+                span("none", Style::Muted),
+            ]);
         }
         BridgeState::Listening(socket) => {
             if degraded {
                 lines.push(vec![
-                    span("Status:  ", "muted"),
-                    span("degraded (missing grants)", "warn"),
+                    span("Status:  ", Style::Muted),
+                    span("degraded (missing grants)", Style::Warn),
                 ]);
             } else {
-                lines.push(vec![span("Status:  ", "muted"), span("listening", "ok")]);
+                lines.push(vec![
+                    span("Status:  ", Style::Muted),
+                    span("listening", Style::Ok),
+                ]);
             }
-            push_labeled_value(lines, "Socket:  ", &socket.display().to_string(), "accent");
+            push_labeled_value(
+                lines,
+                "Socket:  ",
+                &socket.display().to_string(),
+                Style::Accent,
+            );
         }
         BridgeState::Stopped => {
-            lines.push(vec![span("Status:  ", "muted"), span("stopped", "warn")]);
-            lines.push(vec![span("Socket:  ", "muted"), span("none", "muted")]);
+            lines.push(vec![
+                span("Status:  ", Style::Muted),
+                span("stopped", Style::Warn),
+            ]);
+            lines.push(vec![
+                span("Socket:  ", Style::Muted),
+                span("none", Style::Muted),
+            ]);
         }
         BridgeState::Error(msg) => {
-            lines.push(vec![span("Status:  ", "muted"), span("error", "error")]);
-            lines.push(vec![span("Socket:  ", "muted"), span("none", "muted")]);
+            lines.push(vec![
+                span("Status:  ", Style::Muted),
+                span("error", Style::Error),
+            ]);
+            lines.push(vec![
+                span("Socket:  ", Style::Muted),
+                span("none", Style::Muted),
+            ]);
             lines.push(Vec::new());
-            lines.push(vec![span("Error details", "error")]);
-            push_indented_wrapped(lines, "  ", msg, "warn");
+            lines.push(vec![span("Error details", Style::Error)]);
+            push_indented_wrapped(lines, "  ", msg, Style::Warn);
         }
     }
 }
 
 fn push_root_lines(lines: &mut Vec<Vec<Span>>, root: Option<&Path>, is_fallback: bool) {
     let Some(root) = root else {
-        lines.push(vec![span("Root:    ", "muted"), span("none", "muted")]);
+        lines.push(vec![
+            span("Root:    ", Style::Muted),
+            span("none", Style::Muted),
+        ]);
         return;
     };
-    let style = if is_fallback { "warn" } else { "normal" };
+    let style = if is_fallback {
+        Style::Warn
+    } else {
+        Style::Normal
+    };
     push_labeled_value(lines, "Root:    ", &root.display().to_string(), style);
     if is_fallback {
         push_indented_wrapped(
             lines,
             "  ",
             "Fallback: no project root; using data directory.",
-            "warn",
+            Style::Warn,
         );
         push_indented_wrapped(
             lines,
             "  ",
             "Auto-match unavailable; pass --socket or set RUVI_MCP_SOCKET.",
-            "muted",
+            Style::Muted,
         );
     }
 }
 
 fn push_missing_grants_lines(lines: &mut Vec<Vec<Span>>, missing_grants: &[String]) {
-    lines.push(vec![span("Warning: missing grants", "warn")]);
+    lines.push(vec![span("Warning: missing grants", Style::Warn)]);
     let list = format!("Missing: {}", missing_grants.join(", "));
-    push_indented_wrapped(lines, "  ", &list, "warn");
+    push_indented_wrapped(lines, "  ", &list, Style::Warn);
     push_indented_wrapped(
         lines,
         "  ",
         "Add to allow in [plugin.ruvi-mcp] (:help plugin-api).",
-        "muted",
+        Style::Muted,
     );
 }
 
 fn push_client_lines(lines: &mut Vec<Vec<Span>>, clients: &[String], pending_reviews: usize) {
-    let count_style = if clients.is_empty() { "muted" } else { "ok" };
+    let count_style = if clients.is_empty() {
+        Style::Muted
+    } else {
+        Style::Ok
+    };
     lines.push(vec![
-        span("Clients: ", "muted"),
+        span("Clients: ", Style::Muted),
         span(&clients.len().to_string(), count_style),
     ]);
     if clients.is_empty() {
-        lines.push(vec![span("  (none connected)", "muted")]);
+        lines.push(vec![span("  (none connected)", Style::Muted)]);
     } else {
         for client in clients {
-            push_prefixed_wrapped(lines, "  - ", "    ", client, "normal");
+            push_prefixed_wrapped(lines, "  - ", "    ", client, Style::Normal);
         }
     }
     if pending_reviews > 0 {
         lines.push(vec![
-            span("Reviews: ", "muted"),
+            span("Reviews: ", Style::Muted),
             span(
                 &format!("{pending_reviews} pending (d will cancel)"),
-                "warn",
+                Style::Warn,
             ),
         ]);
     }
@@ -246,39 +283,42 @@ fn push_setup_summary(lines: &mut Vec<Vec<Span>>, exe_path: &str) {
     let json_line = format!("\"ruvi\": {{ \"command\": \"{exe_path}\", \"args\": [\"connect\"] }}");
     let claude_line = format!("claude mcp add ruvi -- {} connect", shell_quote(exe_path));
 
-    lines.push(vec![span("Connect an MCP agent", "title")]);
-    lines.push(vec![span("Generic JSON:", "muted")]);
-    push_indented_wrapped(lines, "  ", &json_line, "normal");
-    lines.push(vec![span("Claude Code:", "muted")]);
-    push_indented_wrapped(lines, "  ", &claude_line, "normal");
+    lines.push(vec![span("Connect an MCP agent", Style::Title)]);
+    lines.push(vec![span("Generic JSON:", Style::Muted)]);
+    push_indented_wrapped(lines, "  ", &json_line, Style::Normal);
+    lines.push(vec![span("Claude Code:", Style::Muted)]);
+    push_indented_wrapped(lines, "  ", &claude_line, Style::Normal);
     lines.push(Vec::new());
     lines.push(vec![
-        span("Press ", "muted"),
-        span("c", "key"),
-        span(" (or ", "muted"),
-        span(":Mcp setup", "accent"),
-        span(") for a copyable setup tab.", "muted"),
+        span("Press ", Style::Muted),
+        span("c", Style::Key),
+        span(" (or ", Style::Muted),
+        span(":Mcp setup", Style::Accent),
+        span(") for a copyable setup tab.", Style::Muted),
     ]);
 }
 
 /// Renders `label` followed by `value`, wrapping continuation lines with a
 /// two-space indent so every line fits within [`PANEL_TEXT_WIDTH`].
-fn push_labeled_value(lines: &mut Vec<Vec<Span>>, label: &str, value: &str, value_style: &str) {
+fn push_labeled_value(lines: &mut Vec<Vec<Span>>, label: &str, value: &str, value_style: Style) {
     let first_width = PANEL_TEXT_WIDTH.saturating_sub(label.chars().count());
     let cont_indent = "  ";
     let cont_width = PANEL_TEXT_WIDTH.saturating_sub(cont_indent.len());
     let wrapped = wrap_with_widths(value, first_width, cont_width);
     if wrapped.is_empty() {
-        lines.push(vec![span(label, "muted")]);
+        lines.push(vec![span(label, Style::Muted)]);
         return;
     }
-    lines.push(vec![span(label, "muted"), span(&wrapped[0], value_style)]);
+    lines.push(vec![
+        span(label, Style::Muted),
+        span(&wrapped[0], value_style),
+    ]);
     for chunk in &wrapped[1..] {
         lines.push(vec![span(&format!("{cont_indent}{chunk}"), value_style)]);
     }
 }
 
-fn push_indented_wrapped(lines: &mut Vec<Vec<Span>>, indent: &str, text: &str, style: &str) {
+fn push_indented_wrapped(lines: &mut Vec<Vec<Span>>, indent: &str, text: &str, style: Style) {
     let width = PANEL_TEXT_WIDTH.saturating_sub(indent.chars().count());
     for chunk in wrap_text(text, width) {
         lines.push(vec![span(&format!("{indent}{chunk}"), style)]);
@@ -290,7 +330,7 @@ fn push_prefixed_wrapped(
     first_prefix: &str,
     cont_prefix: &str,
     text: &str,
-    style: &str,
+    style: Style,
 ) {
     let first_width = PANEL_TEXT_WIDTH.saturating_sub(first_prefix.chars().count());
     let cont_width = PANEL_TEXT_WIDTH.saturating_sub(cont_prefix.chars().count());
@@ -301,10 +341,11 @@ fn push_prefixed_wrapped(
     }
 }
 
-fn span(text: &str, style: &str) -> Span {
+fn span(text: &str, style: Style) -> Span {
     Span {
         text: text.to_owned(),
-        style: style.to_owned(),
+        style,
+        bg: None,
     }
 }
 

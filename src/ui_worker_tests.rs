@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ruvi_plugin_sdk::host::Host;
+use ruvi_plugin_sdk::protocol::ReviewId;
 use serde_json::{Value, json};
 
 use super::*;
@@ -175,7 +176,7 @@ fn confirm_disconnect_cancels_reviews_only_when_user_confirms() {
 
     // Register a pending review waiter.
     let reviews_for_wait = reviews.clone();
-    let waiter = thread::spawn(move || reviews_for_wait.wait(42));
+    let waiter = thread::spawn(move || reviews_for_wait.wait(ReviewId(42)));
     let deadline = Instant::now() + Duration::from_secs(2);
     while reviews.pending_count() == 0 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));

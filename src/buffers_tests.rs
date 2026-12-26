@@ -1,23 +1,25 @@
 //! Path resolution, buffer lookup and selection cutting.
 
+use ruvi_plugin_sdk::protocol::BufferRef;
+
 use super::*;
 
 fn pos(line: usize, col: usize) -> Position {
     Position { line, col }
 }
 
-fn state_with(cwd: &str, paths: &[&str]) -> EditorState {
-    EditorState {
+fn state_with(cwd: &str, paths: &[&str]) -> EditorStateResult {
+    EditorStateResult {
         cwd: PathBuf::from(cwd),
         mode: "normal".into(),
-        active: 1,
+        active: BufferRef(1),
         cursor: pos(0, 0),
         selection: None,
         buffers: paths
             .iter()
             .zip(1..)
             .map(|(p, id)| BufferInfo {
-                buffer: id,
+                buffer: BufferRef(id),
                 path: Some(PathBuf::from(p)),
                 filetype: None,
                 version: 1,
@@ -208,11 +210,11 @@ fn buffers_are_found_by_absolute_or_cwd_relative_path() {
     let state = state_with("/p", &["src/a.rs", "/p/b.rs"]);
     assert_eq!(
         find(&state, Path::new("/p/src/a.rs")).map(|b| b.buffer),
-        Some(1)
+        Some(BufferRef(1))
     );
     assert_eq!(
         find(&state, Path::new("/p/b.rs")).map(|b| b.buffer),
-        Some(2)
+        Some(BufferRef(2))
     );
     assert!(find(&state, Path::new("/p/c.rs")).is_none());
 }

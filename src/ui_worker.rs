@@ -10,15 +10,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use ruvi_plugin_sdk::host::Host;
+use ruvi_plugin_sdk::protocol::{
+    Capability, ConfirmChoice, Level, MessageParams, Position, StreamCloseParams, StreamOpenParams,
+    StreamOpenResult, StreamWriteParams, TabFocusParams, TabOpenParams, TabOpenResult, TabRef,
+    UiConfirmParams, UiConfirmResult, UiOpenResult, UiUpdateParams, ViewId, ViewRef, methods,
+};
 use serde_json::Value;
 
 use crate::connections::Connections;
 use crate::panel::{BridgeState, PanelSnapshot, SETUP_TAB_TITLE, build_status_view};
-use crate::protocol::{
-    ConfirmChoice, ConfirmParams, ConfirmResult, NotifyParams, Position, REQUIRED_GRANTS,
-    StreamCloseParams, StreamOpenParams, StreamOpenResult, StreamWriteParams, TabFocusParams,
-    TabOpenParams, TabOpenResult, UiOpenResult, UiUpdateParams, ViewRef, methods,
-};
+use crate::plugin::REQUIRED_GRANTS;
 use crate::reviews::Reviews;
 
 /// Session-level diagnostics metadata displayed in the status panel.
@@ -67,12 +68,12 @@ impl SnapshotSource {
 
 /// Returns the grants from [`REQUIRED_GRANTS`] not present in `granted`.
 #[must_use]
-pub fn missing_grants_for(granted: &[String]) -> Vec<String> {
+pub fn missing_grants_for(granted: &[Capability]) -> Vec<String> {
     REQUIRED_GRANTS
         .iter()
         .copied()
-        .filter(|g| !granted.iter().any(|have| have == g))
-        .map(str::to_owned)
+        .filter(|g| !granted.contains(g))
+        .map(|g| g.name().to_owned())
         .collect()
 }
 
@@ -85,13 +86,13 @@ type SnapshotBuilder = Box<dyn FnOnce() -> PanelSnapshot + Send>;
 enum UiCommand {
     OpenOrUpdate(PanelSnapshot),
     RefreshIfOpen(PanelSnapshot),
-    Closed(u64),
+    Closed(ViewId),
     OpenSetup {
         root: String,
         text: String,
     },
     Notify {
-        level: String,
+        level: Level,
         message: String,
     },
     ConfirmDisconnect {
@@ -126,7 +127,7 @@ impl UiWorker {
         let _ = self.tx.send(UiCommand::RefreshIfOpen(snapshot));
     }
 
-    pub fn note_closed(&self, view: u64) {
+    pub fn note_closed(&self, view: ViewId) {
         let _ = self.tx.send(UiCommand::Closed(view));
     }
 
@@ -134,9 +135,9 @@ impl UiWorker {
         let _ = self.tx.send(UiCommand::OpenSetup { root, text });
     }
 
-    pub fn notify(&self, level: &str, message: &str) {
+    pub fn notify(&self, level: Level, message: &str) {
         let _ = self.tx.send(UiCommand::Notify {
-            level: level.to_owned(),
+            level,
             message: message.to_owned(),
         });
     }
@@ -158,8 +159,8 @@ impl UiWorker {
 }
 
 fn run_worker(host: &Host, rx: &Receiver<UiCommand>) {
-    let mut panel_view: Option<u64> = None;
-    let mut setup_tab: Option<u64> = None;
+    let mut panel_view: Option<ViewId> = None;
+    let mut setup_tab: Option<TabRef> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             UiCommand::OpenOrUpdate(snapshot) => {
@@ -177,7 +178,7 @@ fn run_worker(host: &Host, rx: &Receiver<UiCommand>) {
                 handle_open_setup(host, &mut panel_view, &mut setup_tab, root, text);
             }
             UiCommand::Notify { level, message } => {
-                send_notify(host, &level, &message);
+                send_notify(host, level, &message);
             }
             UiCommand::ConfirmDisconnect {
                 pending,
@@ -198,7 +199,7 @@ fn run_worker(host: &Host, rx: &Receiver<UiCommand>) {
     }
 }
 
-fn open_or_update_view(host: &Host, panel_view: &mut Option<u64>, snapshot: &PanelSnapshot) {
+fn open_or_update_view(host: &Host, panel_view: &mut Option<ViewId>, snapshot: &PanelSnapshot) {
     let view_content = build_status_view(snapshot);
     if let Some(view) = *panel_view {
         let params = UiUpdateParams {
@@ -219,7 +220,7 @@ fn open_or_update_view(host: &Host, panel_view: &mut Option<u64>, snapshot: &Pan
     }
 }
 
-fn refresh_view(host: &Host, panel_view: &mut Option<u64>, snapshot: &PanelSnapshot) {
+fn refresh_view(host: &Host, panel_view: &mut Option<ViewId>, snapshot: &PanelSnapshot) {
     let Some(view) = *panel_view else {
         return;
     };
@@ -235,7 +236,7 @@ fn refresh_view(host: &Host, panel_view: &mut Option<u64>, snapshot: &PanelSnaps
     }
 }
 
-fn close_panel(host: &Host, panel_view: &mut Option<u64>) {
+fn close_panel(host: &Host, panel_view: &mut Option<ViewId>) {
     if let Some(view) = panel_view.take() {
         let _ = host.request::<_, Value>(methods::UI_CLOSE, &ViewRef { view });
     }
@@ -243,14 +244,14 @@ fn close_panel(host: &Host, panel_view: &mut Option<u64>) {
 
 fn handle_open_setup(
     host: &Host,
-    panel_view: &mut Option<u64>,
-    setup_tab: &mut Option<u64>,
+    panel_view: &mut Option<ViewId>,
+    setup_tab: &mut Option<TabRef>,
     root: String,
     text: String,
 ) {
     if let Some(tab) = *setup_tab {
         if host
-            .request::<_, Value>(methods::TAB_FOCUS, &TabFocusParams { tab })
+            .request::<_, Value>(methods::TAB_FOCUS, &TabFocusParams { tab, block: None })
             .is_ok()
         {
             close_panel(host, panel_view);
@@ -264,17 +265,20 @@ fn handle_open_setup(
             close_panel(host, panel_view);
         }
         Err(err) => {
-            send_notify(host, "error", &err);
+            send_notify(host, Level::Error, &err);
         }
     }
 }
 
-fn open_setup_tab(host: &Host, root: String, text: String) -> Result<u64, String> {
+fn open_setup_tab(host: &Host, root: String, text: String) -> Result<TabRef, String> {
     let params = TabOpenParams {
         root,
         title: Some(SETUP_TAB_TITLE.to_owned()),
         focus: true,
         transcript: true,
+        chat: false,
+        home: false,
+        at_start: false,
     };
     let opened: TabOpenResult = host
         .request(methods::TAB_OPEN, &params)
@@ -318,14 +322,14 @@ fn open_setup_tab(host: &Host, root: String, text: String) -> Result<u64, String
 
 fn handle_confirm_disconnect(
     host: &Host,
-    panel_view: &mut Option<u64>,
+    panel_view: &mut Option<ViewId>,
     pending: usize,
     reviews: &Reviews,
     connections: &Connections,
     build_snapshot: SnapshotBuilder,
 ) {
     let params = disconnect_question(pending);
-    match host.request::<_, ConfirmResult>(methods::UI_CONFIRM, &params) {
+    match host.request::<_, UiConfirmResult>(methods::UI_CONFIRM, &params) {
         Ok(res) if res.choice.as_deref() == Some(CONFIRM_DISCONNECT) => {
             reviews.cancel_all();
             let count = connections.disconnect_all();
@@ -338,19 +342,23 @@ fn handle_confirm_disconnect(
                      cancelled {pending} pending review(s)"
                 )
             };
-            send_notify(host, "info", &msg);
+            send_notify(host, Level::Info, &msg);
         }
         Ok(_) => {
-            send_notify(host, "info", "disconnect cancelled");
+            send_notify(host, Level::Info, "disconnect cancelled");
         }
         Err(err) => {
-            send_notify(host, "error", &format!("cannot confirm disconnect: {err}"));
+            send_notify(
+                host,
+                Level::Error,
+                &format!("cannot confirm disconnect: {err}"),
+            );
         }
     }
 }
 
-fn disconnect_question(pending: usize) -> ConfirmParams {
-    ConfirmParams {
+fn disconnect_question(pending: usize) -> UiConfirmParams {
+    UiConfirmParams {
         title: "Disconnect MCP clients".to_owned(),
         message: format!(
             "{pending} edit review(s) are still pending. \
@@ -360,22 +368,24 @@ fn disconnect_question(pending: usize) -> ConfirmParams {
             ConfirmChoice {
                 id: CONFIRM_DISCONNECT.to_owned(),
                 label: "Disconnect and cancel".to_owned(),
-                shortcut: 'd',
+                shortcut: Some('d'),
             },
             ConfirmChoice {
                 id: CONFIRM_KEEP.to_owned(),
                 label: "Keep connected".to_owned(),
-                shortcut: 'k',
+                shortcut: Some('k'),
             },
         ],
-        cancel_id: CONFIRM_KEEP.to_owned(),
+        cancel_id: Some(CONFIRM_KEEP.to_owned()),
+        default_id: None,
+        chat: None,
     }
 }
 
-fn send_notify(host: &Host, level: &str, message: &str) {
-    let params = NotifyParams {
+fn send_notify(host: &Host, level: Level, message: &str) {
+    let params = MessageParams {
         message: message.to_owned(),
-        level: level.to_owned(),
+        level,
     };
     if let Err(err) = host.request::<_, Value>(methods::UI_NOTIFY, &params) {
         eprintln!("ruvi-mcp: cannot show a message: {err}");

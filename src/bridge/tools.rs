@@ -3,6 +3,11 @@
 
 use std::path::{Path, PathBuf};
 
+use ruvi_plugin_sdk::protocol::{
+    BufferRef, EditorDiagnosticsParams, EditorOpenParams, EditorOpenResult, EditorStateResult,
+    EditorTextParams, EditorTextResult, INVALID_PARAMS, LineRange, MessageParams, OpenTarget,
+    ReviewFileChange, ReviewLayout, ReviewProposeParams, ReviewProposeResult, methods,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -14,10 +19,6 @@ use super::schemas::{
     TOOL_PROPOSE_EDIT, TOOL_READ_BUFFER, TOOL_SHOW_MESSAGE,
 };
 use crate::buffers;
-use crate::protocol::{
-    DiagnosticsParams, EditorState, INVALID_PARAMS, LineRange, NotifyParams, OpenParams,
-    OpenResult, ReviewChange, ReviewParams, ReviewProposed, TextParams, TextResult, methods,
-};
 
 /// Title of a review when the agent gives none.
 const DEFAULT_REVIEW_TITLE: &str = "Edit proposed by an agent";
@@ -59,12 +60,14 @@ impl Bridge {
 
     fn open_file(&self, args: &OpenFile) -> ToolResult {
         let path = self.resolve(&args.path)?;
-        let params = OpenParams {
+        let params = EditorOpenParams {
             path: path_string(&path),
             line: args.line,
             col: args.col,
+            target: OpenTarget::Current,
+            focus: true,
         };
-        let opened: OpenResult = self
+        let opened: EditorOpenResult = self
             .host
             .request(methods::EDITOR_OPEN, &params)
             .map_err(|e| e.to_string())?;
@@ -91,9 +94,9 @@ impl Bridge {
                 end: end.unwrap_or(usize::MAX),
             }),
         };
-        let text: TextResult = self
+        let text: EditorTextResult = self
             .host
-            .request(methods::EDITOR_TEXT, &TextParams { buffer, lines })
+            .request(methods::EDITOR_TEXT, &EditorTextParams { buffer, lines })
             .map_err(|e| e.to_string())?;
         to_text(
             &json!({ "buffer": buffer, "path": path, "version": text.version, "text": text.text }),
@@ -114,11 +117,11 @@ impl Bridge {
             start: start.line,
             end: end.line,
         });
-        let text: TextResult = self
+        let text: EditorTextResult = self
             .host
             .request(
                 methods::EDITOR_TEXT,
-                &TextParams {
+                &EditorTextParams {
                     buffer: state.active,
                     lines,
                 },
@@ -139,25 +142,31 @@ impl Bridge {
         };
         let found: Value = self
             .host
-            .request(methods::EDITOR_DIAGNOSTICS, &DiagnosticsParams { buffer })
+            .request(
+                methods::EDITOR_DIAGNOSTICS,
+                &EditorDiagnosticsParams { buffer },
+            )
             .map_err(|e| e.to_string())?;
         to_text(&found)
     }
 
     fn propose_edit(&self, args: ProposeEdit) -> ToolResult {
         let path = self.resolve(&args.path)?;
-        let params = ReviewParams {
-            title: args
-                .title
-                .unwrap_or_else(|| DEFAULT_REVIEW_TITLE.to_owned()),
+        let params = ReviewProposeParams {
+            title: Some(
+                args.title
+                    .unwrap_or_else(|| DEFAULT_REVIEW_TITLE.to_owned()),
+            ),
             description: args.description,
-            changes: vec![ReviewChange {
-                path: path_string(&path),
+            layout: ReviewLayout::SideBySide,
+            changes: vec![ReviewFileChange {
+                path: Some(path_string(&path)),
+                buffer: None,
                 version: args.version,
                 edits: args.edits,
             }],
         };
-        let proposed: ReviewProposed = self
+        let proposed: ReviewProposeResult = self
             .host
             .request(methods::REVIEW_PROPOSE, &params)
             .map_err(|e| e.to_string())?;
@@ -169,9 +178,9 @@ impl Bridge {
     }
 
     fn show_message(&self, args: ShowMessage) -> ToolResult {
-        let params = NotifyParams {
+        let params = MessageParams {
             message: args.message,
-            level: args.level.unwrap_or_default().as_str().to_owned(),
+            level: args.level.unwrap_or_default().to_protocol(),
         };
         let _: Value = self
             .host
@@ -184,7 +193,7 @@ impl Bridge {
         buffers::resolve(self.session.root.as_deref(), &self.session.data_dir, raw)
     }
 
-    fn state(&self) -> Result<EditorState, String> {
+    fn state(&self) -> Result<EditorStateResult, String> {
         self.host
             .request(methods::EDITOR_STATE, &json!({}))
             .map_err(|e| e.to_string())
@@ -193,9 +202,9 @@ impl Bridge {
     /// The buffer of `raw`, or the active buffer without a path.
     fn buffer_of(
         &self,
-        state: &EditorState,
+        state: &EditorStateResult,
         raw: Option<&str>,
-    ) -> Result<(u64, Option<PathBuf>), String> {
+    ) -> Result<(BufferRef, Option<PathBuf>), String> {
         let Some(raw) = raw else {
             let path = state
                 .buffers

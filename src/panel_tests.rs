@@ -43,7 +43,7 @@ fn base_snapshot() -> PanelSnapshot {
 fn status_view_shows_listening_state_clients_and_keys() {
     let snapshot = base_snapshot();
     let view = build_status_view(&snapshot);
-    assert_eq!(view.kind, "float");
+    assert_eq!(view.kind, ViewKind::Float);
     assert_eq!(view.title.as_deref(), Some(PANEL_TITLE));
     assert!(!view.list);
     assert_all_lines_fit(&view);
@@ -179,7 +179,7 @@ fn status_view_shows_degraded_status_for_missing_grants_fallback_root_and_pendin
 
     // Ensure degraded status uses warn style rather than ok.
     let status_line = &view.lines[0];
-    assert_eq!(status_line[1].style, "warn");
+    assert_eq!(status_line[1].style, Style::Warn);
 }
 
 #[test]

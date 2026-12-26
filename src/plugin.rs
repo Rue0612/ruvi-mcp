@@ -10,16 +10,16 @@ use std::thread;
 
 use ruvi_plugin_sdk::framing::{read_message, write_message};
 use ruvi_plugin_sdk::host::{Host, HostError};
+use ruvi_plugin_sdk::protocol::{
+    Capability, CommandRunParams, INVALID_PARAMS, InitializeParams, Level, METHOD_NOT_FOUND,
+    MessageParams, PROTOCOL_VERSION, ReviewResolvedParams, UiKeyParams, ViewRef, methods,
+};
 use serde_json::{Value, json};
 
 use crate::bridge::Session;
 use crate::connections::Connections;
 use crate::listener::{self, ListenerHandle};
 use crate::panel::{BridgeState, PanelSnapshot, UiWorker, actions, build_setup_transcript};
-use crate::protocol::{
-    CommandRunParams, INVALID_PARAMS, InitializeParams, METHOD_NOT_FOUND, PROTOCOL_VERSION,
-    ReviewResolved, UiKeyParams, ViewRef, methods,
-};
 use crate::reviews::Reviews;
 use crate::sockets;
 use crate::ui_worker::{PanelMeta, SnapshotSource, missing_grants_for};
@@ -28,10 +28,14 @@ use crate::ui_worker::{PanelMeta, SnapshotSource, missing_grants_for};
 const COMMAND_NAME: &str = "Mcp";
 /// Shortcut Ex command name for opening the copyable setup tab.
 const SETUP_COMMAND_NAME: &str = "McpSetup";
-/// The grant that lets the plugin create its socket.
-const LISTEN_GRANT: &str = "listen-local";
-/// The grant UI calls (`ui/open`, `ui/notify`, `tab/open`) need.
-const UI_GRANT: &str = "ui";
+/// Grants this plugin needs, as named in the `[plugin.ruvi-mcp]` `allow` list.
+pub(crate) const REQUIRED_GRANTS: &[Capability] = &[
+    Capability::Ui,
+    Capability::EditorRead,
+    Capability::ProjectRead,
+    Capability::Review,
+    Capability::ListenLocal,
+];
 /// Bounded queue capacity for outgoing JSON-RPC messages to Ruvi.
 const HOST_CHANNEL_CAPACITY: usize = 256;
 
@@ -79,7 +83,7 @@ struct Plugin {
     connections: Connections,
     source: SnapshotSource,
     session: Option<Session>,
-    granted: Vec<String>,
+    granted: Vec<Capability>,
     socket: Option<PathBuf>,
     listener: Option<ListenerHandle>,
 }
@@ -177,13 +181,15 @@ impl Plugin {
                 Ok(closed) => self.ui.note_closed(closed.view),
                 Err(err) => eprintln!("ruvi-mcp: bad ui/closed: {err}"),
             },
-            methods::REVIEW_RESOLVED => match serde_json::from_value::<ReviewResolved>(params) {
-                Ok(resolved) => {
-                    self.reviews.resolve(resolved);
-                    self.refresh_panel();
+            methods::REVIEW_RESOLVED => {
+                match serde_json::from_value::<ReviewResolvedParams>(params) {
+                    Ok(resolved) => {
+                        self.reviews.resolve(resolved);
+                        self.refresh_panel();
+                    }
+                    Err(err) => eprintln!("ruvi-mcp: bad review/resolved: {err}"),
                 }
-                Err(err) => eprintln!("ruvi-mcp: bad review/resolved: {err}"),
-            },
+            }
             _ => {}
         }
         Flow::Continue
@@ -224,7 +230,7 @@ impl Plugin {
             return;
         }
         if run.name != COMMAND_NAME {
-            self.tell_user("error", &format!("unknown command :{}", run.name));
+            self.tell_user(Level::Error, &format!("unknown command :{}", run.name));
             return;
         }
         let subcommand = run.args.trim();
@@ -236,7 +242,7 @@ impl Plugin {
             "disconnect" => self.disconnect_and_notify(),
             other => {
                 self.tell_user(
-                    "error",
+                    Level::Error,
                     &format!(
                         "unknown subcommand `{other}` (expected: status, setup, start, stop, disconnect)"
                     ),
@@ -258,9 +264,9 @@ impl Plugin {
     fn start_and_notify(&mut self) {
         let message = self.start_listener(false);
         let level = if matches!(self.bridge_state(), BridgeState::Error(_)) {
-            "error"
+            Level::Error
         } else {
-            "info"
+            Level::Info
         };
         self.tell_user(level, &message);
     }
@@ -272,7 +278,7 @@ impl Plugin {
         } else {
             "listener is already stopped"
         };
-        self.tell_user("info", msg);
+        self.tell_user(Level::Info, msg);
     }
 
     fn disconnect_and_notify(&mut self) {
@@ -293,13 +299,13 @@ impl Plugin {
         } else {
             format!("disconnected {count} active client(s)")
         };
-        self.tell_user("info", &msg);
+        self.tell_user(Level::Info, &msg);
     }
 
     fn open_status_panel(&self) {
         let snapshot = self.snapshot();
         if !self.has_ui_grant() {
-            self.log("info", &snapshot.summary());
+            self.log(Level::Info, &snapshot.summary());
             return;
         }
         self.ui.open_or_update(snapshot);
@@ -308,7 +314,10 @@ impl Plugin {
     fn open_setup_tab(&self) {
         let snapshot = self.snapshot();
         if !self.has_ui_grant() {
-            self.log("warn", "cannot open setup tab: `ui` grant is not allowed");
+            self.log(
+                Level::Warn,
+                "cannot open setup tab: `ui` grant is not allowed",
+            );
             return;
         }
         let Some(session) = self.session.as_ref() else {
@@ -329,7 +338,7 @@ impl Plugin {
         let missing = missing_grants_for(&self.granted);
         if !missing.is_empty() {
             self.tell_user(
-                "warn",
+                Level::Warn,
                 &format!(
                     "add {} to allow in [plugin.ruvi-mcp] (:help plugin-api)",
                     missing.join(", ")
@@ -338,9 +347,9 @@ impl Plugin {
         }
         let message = self.start_listener(true);
         if matches!(self.bridge_state(), BridgeState::Error(_))
-            && self.granted.iter().any(|g| g == LISTEN_GRANT)
+            && self.granted.contains(&Capability::ListenLocal)
         {
-            self.tell_user("error", &message);
+            self.tell_user(Level::Error, &message);
         }
     }
 
@@ -357,8 +366,11 @@ impl Plugin {
             self.set_state(BridgeState::Error(msg.clone()));
             return msg;
         };
-        if !self.granted.iter().any(|g| g == LISTEN_GRANT) {
-            let msg = format!("not listening: {LISTEN_GRANT} is not allowed");
+        if !self.granted.contains(&Capability::ListenLocal) {
+            let msg = format!(
+                "not listening: {} is not allowed",
+                Capability::ListenLocal.name()
+            );
             self.set_state(BridgeState::Error(msg.clone()));
             return msg;
         }
@@ -417,7 +429,7 @@ impl Plugin {
     }
 
     fn has_ui_grant(&self) -> bool {
-        self.granted.iter().any(|g| g == UI_GRANT)
+        self.granted.contains(&Capability::Ui)
     }
 
     fn bridge_state(&self) -> BridgeState {
@@ -447,13 +459,18 @@ impl Plugin {
         }
     }
 
-    fn log(&self, level: &str, message: &str) {
-        self.host
-            .notify(methods::LOG, &json!({ "message": message, "level": level }));
+    fn log(&self, level: Level, message: &str) {
+        self.host.notify(
+            methods::LOG,
+            &MessageParams {
+                message: message.to_owned(),
+                level,
+            },
+        );
     }
 
     /// Shows `message` in Ruvi, or logs it when the plugin may not.
-    fn tell_user(&self, level: &str, message: &str) {
+    fn tell_user(&self, level: Level, message: &str) {
         if !self.has_ui_grant() {
             self.log(level, message);
             return;

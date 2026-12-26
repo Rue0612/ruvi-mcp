@@ -1,8 +1,7 @@
 //! Tool arguments, as the agent sends them.
 
+use ruvi_plugin_sdk::protocol::{Level as ProtocolLevel, TextEdit};
 use serde::Deserialize;
-
-use crate::protocol::TextEdit;
 
 /// Arguments of `open_file`.
 #[derive(Debug, Deserialize)]
@@ -83,11 +82,11 @@ pub enum Level {
 
 impl Level {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub const fn to_protocol(self) -> ProtocolLevel {
         match self {
-            Self::Info => "info",
-            Self::Warn => "warn",
-            Self::Error => "error",
+            Self::Info => ProtocolLevel::Info,
+            Self::Warn => ProtocolLevel::Warn,
+            Self::Error => ProtocolLevel::Error,
         }
     }
 }
