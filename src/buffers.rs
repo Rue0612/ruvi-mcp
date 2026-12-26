@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use crate::protocol::{BufferInfo, EditorState, Position};
+use ruvi_plugin_sdk::protocol::{BufferInfo, EditorStateResult, Position};
 
 /// Maximum symlink indirections followed while resolving a path (matches Linux
 /// `MAXSYMLINKS`).
@@ -163,7 +163,7 @@ pub fn normalize(path: &Path) -> PathBuf {
 /// The open buffer showing `path`, if any. Buffer paths relative to Ruvi's
 /// working directory are resolved against it.
 #[must_use]
-pub fn find<'a>(state: &'a EditorState, path: &Path) -> Option<&'a BufferInfo> {
+pub fn find<'a>(state: &'a EditorStateResult, path: &Path) -> Option<&'a BufferInfo> {
     let wanted = canonical(path);
     state.buffers.iter().find(|buf| {
         buf.path
