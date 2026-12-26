@@ -63,7 +63,7 @@ pub fn question(client: &str, version: &str) -> UiConfirmParams {
     let choice = |id: &str, label: &str, shortcut| ConfirmChoice {
         id: id.to_owned(),
         label: label.to_owned(),
-        shortcut: Some(shortcut),
+        shortcut,
     };
     let label = format_client_label(client, version);
     UiConfirmParams {
@@ -73,8 +73,8 @@ pub fn question(client: &str, version: &str) -> UiConfirmParams {
              selection and diagnostics, open files, and propose edits for you to review."
         ),
         choices: vec![
-            choice(ALLOW, "Allow this time", 'o'),
-            choice(DENY, "Deny", 'd'),
+            choice(DENY, "Deny", Some('d')),
+            choice(ALLOW, "Allow this time", None),
         ],
         cancel_id: Some(DENY.to_owned()),
         default_id: None,
