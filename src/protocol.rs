@@ -38,6 +38,7 @@ pub mod methods {
     pub const UI_NOTIFY: &str = "ui/notify";
     pub const UI_CONFIRM: &str = "ui/confirm";
     pub const TAB_OPEN: &str = "tab/open";
+    pub const TAB_FOCUS: &str = "tab/focus";
     pub const EDITOR_STATE: &str = "editor/state";
     pub const EDITOR_TEXT: &str = "editor/text";
     pub const EDITOR_OPEN: &str = "editor/open";
@@ -304,10 +305,15 @@ pub struct TabOpenParams {
 /// `tab/open` result.
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct TabOpenResult {
-    #[allow(dead_code)]
     pub tab: u64,
     #[serde(default)]
     pub buffer: Option<u64>,
+}
+
+/// `tab/focus` parameters.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct TabFocusParams {
+    pub tab: u64,
 }
 
 /// `editor/stream/open` parameters.

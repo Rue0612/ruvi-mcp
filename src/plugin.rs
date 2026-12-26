@@ -18,11 +18,16 @@ use crate::listener::{self, ListenerHandle};
 use crate::panel::{BridgeState, PanelSnapshot, UiWorker, actions, build_setup_transcript};
 use crate::protocol::{
     CommandRunParams, INVALID_PARAMS, InitializeParams, METHOD_NOT_FOUND, PROTOCOL_VERSION,
-    REQUIRED_GRANTS, ReviewResolved, UiKeyParams, ViewRef, methods,
+    ReviewResolved, UiKeyParams, ViewRef, methods,
 };
 use crate::reviews::Reviews;
 use crate::sockets;
+use crate::ui_worker::{PanelMeta, SnapshotSource, missing_grants_for};
 
+/// Primary Ex command name declared in `ruvi-plugin.toml`.
+const COMMAND_NAME: &str = "Mcp";
+/// Shortcut Ex command name for opening the copyable setup tab.
+const SETUP_COMMAND_NAME: &str = "McpSetup";
 /// The grant that lets the plugin create its socket.
 const LISTEN_GRANT: &str = "listen-local";
 /// The grant UI calls (`ui/open`, `ui/notify`, `tab/open`) need.
@@ -72,8 +77,7 @@ struct Plugin {
     ui: UiWorker,
     reviews: Reviews,
     connections: Connections,
-    state: Arc<Mutex<BridgeState>>,
-    exe_path: Arc<str>,
+    source: SnapshotSource,
     session: Option<Session>,
     granted: Vec<String>,
     socket: Option<PathBuf>,
@@ -83,24 +87,26 @@ struct Plugin {
 impl Plugin {
     fn new(host: Host) -> Self {
         let ui = UiWorker::spawn(host.clone());
-        let state = Arc::new(Mutex::new(BridgeState::Starting));
+        let reviews = Reviews::default();
         let connections = Connections::new();
-        let exe_path: Arc<str> = current_exe_path().into();
-        let hook_state = Arc::clone(&state);
-        let hook_connections = connections.clone();
+        let source = SnapshotSource {
+            state: Arc::new(Mutex::new(BridgeState::Starting)),
+            meta: Arc::new(Mutex::new(PanelMeta::default())),
+            connections: connections.clone(),
+            reviews: reviews.clone(),
+            exe_path: current_exe_path().into(),
+        };
+        let hook_source = source.clone();
         let hook_ui = ui.clone();
-        let hook_exe = Arc::clone(&exe_path);
         connections.set_on_change(Arc::new(move || {
-            let snapshot = snapshot_from(&hook_state, &hook_connections, &hook_exe);
-            hook_ui.refresh_if_open(snapshot);
+            hook_ui.refresh_if_open(hook_source.snapshot());
         }));
         Self {
             host,
             ui,
-            reviews: Reviews::default(),
+            reviews,
             connections,
-            state,
-            exe_path,
+            source,
             session: None,
             granted: Vec::new(),
             socket: None,
@@ -149,7 +155,7 @@ impl Plugin {
                         code: INVALID_PARAMS,
                         message: err.to_string(),
                     })?;
-                self.run_command(&run)?;
+                self.run_command(&run);
                 Ok(Value::Null)
             }
             _ => Err(HostError {
@@ -172,7 +178,10 @@ impl Plugin {
                 Err(err) => eprintln!("ruvi-mcp: bad ui/closed: {err}"),
             },
             methods::REVIEW_RESOLVED => match serde_json::from_value::<ReviewResolved>(params) {
-                Ok(resolved) => self.reviews.resolve(resolved),
+                Ok(resolved) => {
+                    self.reviews.resolve(resolved);
+                    self.refresh_panel();
+                }
                 Err(err) => eprintln!("ruvi-mcp: bad review/resolved: {err}"),
             },
             _ => {}
@@ -187,6 +196,21 @@ impl Plugin {
                 params.protocol_version
             );
         }
+        let missing_grants = missing_grants_for(&params.granted);
+        let root_is_fallback = params.root.is_none();
+        let bound_root = params
+            .root
+            .clone()
+            .unwrap_or_else(|| params.data_dir.clone());
+        *self
+            .source
+            .meta
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = PanelMeta {
+            missing_grants,
+            root: Some(bound_root),
+            root_is_fallback,
+        };
         self.granted = params.granted;
         self.session = Some(Session {
             root: params.root,
@@ -194,65 +218,83 @@ impl Plugin {
         });
     }
 
-    fn run_command(&mut self, run: &CommandRunParams) -> Result<(), HostError> {
+    fn run_command(&mut self, run: &CommandRunParams) {
+        if run.name == SETUP_COMMAND_NAME {
+            self.open_setup_tab();
+            return;
+        }
+        if run.name != COMMAND_NAME {
+            self.tell_user("error", &format!("unknown command :{}", run.name));
+            return;
+        }
         let subcommand = run.args.trim();
         match subcommand {
             "" | "status" => self.open_status_panel(),
             "setup" => self.open_setup_tab(),
-            "start" => {
-                let message = self.start_listener(false);
-                let level = if matches!(self.bridge_state(), BridgeState::Error(_)) {
-                    "error"
-                } else {
-                    "info"
-                };
-                self.tell_user(level, &format!(":{}: {message}", run.name));
-            }
-            "stop" => {
-                let stopped = self.stop_listener();
-                let msg = if stopped {
-                    "listener stopped"
-                } else {
-                    "listener is already stopped"
-                };
-                self.tell_user("info", &format!(":{}: {msg}", run.name));
-            }
-            "disconnect" => {
-                let count = self.disconnect_clients();
-                let msg = if count == 0 {
-                    "no active clients to disconnect".to_owned()
-                } else {
-                    format!("disconnected {count} active client(s)")
-                };
-                self.tell_user("info", &format!(":{}: {msg}", run.name));
-            }
+            "start" => self.start_and_notify(&run.name),
+            "stop" => self.stop_and_notify(&run.name),
+            "disconnect" => self.disconnect_and_notify(&run.name),
             other => {
-                return Err(HostError {
-                    code: INVALID_PARAMS,
-                    message: format!(
-                        "unknown :{} subcommand `{other}` (expected: status, setup, start, stop, disconnect)",
+                self.tell_user(
+                    "error",
+                    &format!(
+                        ":{}: unknown subcommand `{other}` (expected: status, setup, start, stop, disconnect)",
                         run.name
                     ),
-                });
+                );
             }
         }
-        Ok(())
     }
 
     fn handle_panel_action(&mut self, action: &str) {
         match action {
             actions::SETUP => self.open_setup_tab(),
-            actions::START => {
-                let _ = self.start_listener(false);
-            }
-            actions::STOP => {
-                let _ = self.stop_listener();
-            }
-            actions::DISCONNECT => {
-                let _ = self.disconnect_clients();
-            }
+            actions::START => self.start_and_notify(COMMAND_NAME),
+            actions::STOP => self.stop_and_notify(COMMAND_NAME),
+            actions::DISCONNECT => self.disconnect_and_notify(COMMAND_NAME),
             _ => {}
         }
+    }
+
+    fn start_and_notify(&mut self, cmd_name: &str) {
+        let message = self.start_listener(false);
+        let level = if matches!(self.bridge_state(), BridgeState::Error(_)) {
+            "error"
+        } else {
+            "info"
+        };
+        self.tell_user(level, &format!(":{cmd_name}: {message}"));
+    }
+
+    fn stop_and_notify(&mut self, cmd_name: &str) {
+        let stopped = self.stop_listener();
+        let msg = if stopped {
+            "listener stopped"
+        } else {
+            "listener is already stopped"
+        };
+        self.tell_user("info", &format!(":{cmd_name}: {msg}"));
+    }
+
+    fn disconnect_and_notify(&mut self, cmd_name: &str) {
+        let pending = self.reviews.pending_count();
+        if pending > 0 && self.has_ui_grant() {
+            let source = self.source.clone();
+            self.ui.confirm_disconnect(
+                pending,
+                self.reviews.clone(),
+                self.connections.clone(),
+                move || source.snapshot(),
+            );
+            return;
+        }
+        let count = self.disconnect_clients();
+        let msg = if count == 0 {
+            "no active clients to disconnect".to_owned()
+        } else {
+            format!("disconnected {count} active client(s)")
+        };
+        self.tell_user("info", &format!(":{cmd_name}: {msg}"));
     }
 
     fn open_status_panel(&self) {
@@ -285,11 +327,7 @@ impl Plugin {
 
     /// Starts listening once Ruvi finishes initialization.
     fn start_on_init(&mut self) {
-        let missing: Vec<&str> = REQUIRED_GRANTS
-            .iter()
-            .copied()
-            .filter(|g| !self.granted.iter().any(|have| have == g))
-            .collect();
+        let missing = missing_grants_for(&self.granted);
         if !missing.is_empty() {
             self.tell_user(
                 "warn",
@@ -384,19 +422,24 @@ impl Plugin {
     }
 
     fn bridge_state(&self) -> BridgeState {
-        self.state
+        self.source
+            .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
     fn set_state(&self, new_state: BridgeState) {
-        *self.state.lock().unwrap_or_else(PoisonError::into_inner) = new_state;
+        *self
+            .source
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = new_state;
         self.refresh_panel();
     }
 
     fn snapshot(&self) -> PanelSnapshot {
-        snapshot_from(&self.state, &self.connections, &self.exe_path)
+        self.source.snapshot()
     }
 
     fn refresh_panel(&self) {
@@ -417,19 +460,6 @@ impl Plugin {
             return;
         }
         self.ui.notify(level, message);
-    }
-}
-
-fn snapshot_from(
-    state: &Arc<Mutex<BridgeState>>,
-    connections: &Connections,
-    exe_path: &Arc<str>,
-) -> PanelSnapshot {
-    let state = state.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    PanelSnapshot {
-        state,
-        clients: connections.snapshot(),
-        exe_path: exe_path.to_string(),
     }
 }
 
