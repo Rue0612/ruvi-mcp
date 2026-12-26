@@ -18,7 +18,7 @@ fn question_names_the_client_and_offers_allow_or_deny() {
     assert_eq!(ids, [DENY, ALLOW]);
     assert_eq!(q.choices[0].shortcut, Some('d'));
     assert_eq!(q.choices[1].shortcut, None);
-    assert_eq!(q.cancel_id, DENY);
+    assert_eq!(q.cancel_id.as_deref(), Some(DENY));
 }
 
 #[test]

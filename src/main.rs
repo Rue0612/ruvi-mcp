@@ -15,7 +15,6 @@ mod listener;
 mod panel;
 mod peer;
 mod plugin;
-mod protocol;
 mod relay;
 mod reviews;
 mod sockets;

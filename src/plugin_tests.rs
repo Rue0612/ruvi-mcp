@@ -47,7 +47,8 @@ fn without_listen_local_the_plugin_does_not_listen_and_says_why() {
     let (mut plugin, rx) = plugin();
     let data = tempfile::tempdir().unwrap();
     plugin.handle(&json!({ "id": 1, "method": "initialize", "params": {
-        "protocolVersion": 1, "granted": ["editor-read"], "dataDir": data.path() } }));
+        "protocolVersion": 1, "ruviVersion": "0.1.0", "name": "ruvi-mcp",
+        "granted": ["editor-read"], "dataDir": data.path() } }));
     let _ = rx.recv();
     plugin.handle(&json!({ "method": "initialized" }));
     let logged = rx.recv().unwrap();
@@ -69,9 +70,10 @@ fn without_listen_local_the_plugin_does_not_listen_and_says_why() {
 fn exit_stops_the_loop_and_shutdown_removes_the_socket() {
     let (mut plugin, rx) = plugin();
     let data = tempfile::tempdir_in("/tmp").unwrap();
-    let granted: Vec<&str> = REQUIRED_GRANTS.to_vec();
+    let granted: Vec<&str> = REQUIRED_GRANTS.iter().map(|c| c.name()).collect();
     plugin.handle(&json!({ "id": 1, "method": "initialize", "params": {
-        "protocolVersion": 1, "granted": granted, "dataDir": data.path(), "root": "/p" } }));
+        "protocolVersion": 1, "ruviVersion": "0.1.0", "name": "ruvi-mcp",
+        "granted": granted, "dataDir": data.path(), "root": "/p" } }));
     let _ = rx.recv();
     plugin.handle(&json!({ "method": "initialized" }));
     let socket = plugin.socket.clone().expect("listening");
@@ -176,9 +178,10 @@ fn recv_request(rx: &mpsc::Receiver<Value>, expected_method: &str) -> Value {
 }
 
 fn init_with_grants(plugin: &mut Plugin, rx: &mpsc::Receiver<Value>, data_dir: &Path, root: &Path) {
-    let granted: Vec<&str> = REQUIRED_GRANTS.to_vec();
+    let granted: Vec<&str> = REQUIRED_GRANTS.iter().map(|c| c.name()).collect();
     plugin.handle(&json!({ "id": 1, "method": "initialize", "params": {
-        "protocolVersion": 1, "granted": granted, "dataDir": data_dir, "root": root } }));
+        "protocolVersion": 1, "ruviVersion": "0.1.0", "name": "ruvi-mcp",
+        "granted": granted, "dataDir": data_dir, "root": root } }));
     let _ = rx.recv().unwrap();
     plugin.handle(&json!({ "method": "initialized" }));
 }
@@ -235,6 +238,10 @@ fn mcp_subcommands_open_panel_setup_tab_and_control_listener() {
     plugin.handle(
         &json!({ "id": 13, "method": "command/run", "params": { "name": "Mcp", "args": "stop" } }),
     );
+    let stop_notify = recv_request(&rx, methods::UI_NOTIFY);
+    assert_eq!(stop_notify["params"]["level"], "info");
+    assert_eq!(stop_notify["params"]["message"], "listener stopped");
+    plugin.handle(&json!({ "id": stop_notify["id"], "result": null }));
     assert!(plugin.socket.is_none());
     assert!(!first_socket.exists());
     assert_eq!(plugin.bridge_state(), BridgeState::Stopped);
@@ -242,6 +249,14 @@ fn mcp_subcommands_open_panel_setup_tab_and_control_listener() {
     plugin.handle(
         &json!({ "id": 14, "method": "command/run", "params": { "name": "Mcp", "args": "start" } }),
     );
+    let start_notify = recv_request(&rx, methods::UI_NOTIFY);
+    assert_eq!(start_notify["params"]["level"], "info");
+    let start_msg = start_notify["params"]["message"].as_str().unwrap();
+    assert!(
+        start_msg.starts_with("listening on "),
+        "expected unprefixed start message, got: {start_msg}"
+    );
+    plugin.handle(&json!({ "id": start_notify["id"], "result": null }));
     assert!(plugin.socket.is_some());
     assert!(matches!(plugin.bridge_state(), BridgeState::Listening(_)));
 

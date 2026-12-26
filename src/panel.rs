@@ -6,13 +6,12 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 
 use ruvi_plugin_sdk::host::Host;
-use serde_json::{Value, json};
-
-use crate::protocol::{
-    NotifyParams, Position, Span, StreamCloseParams, StreamOpenParams, StreamOpenResult,
-    StreamWriteParams, TabOpenParams, TabOpenResult, UiOpenResult, UiUpdateParams, View, ViewKey,
-    ViewRef, methods,
+use ruvi_plugin_sdk::protocol::{
+    Level, MessageParams, Position, Span, StreamCloseParams, StreamOpenParams, StreamOpenResult,
+    StreamWriteParams, Style, TabOpenParams, TabOpenResult, UiOpenResult, UiUpdateParams, View,
+    ViewId, ViewKey, ViewKind, ViewRef, methods,
 };
+use serde_json::{Value, json};
 
 /// Title shown in the floating status panel border.
 pub const PANEL_TITLE: &str = "MCP Bridge";
@@ -72,7 +71,7 @@ pub fn build_status_view(snapshot: &PanelSnapshot) -> View {
     push_setup_summary(&mut lines, &snapshot.exe_path);
 
     View {
-        kind: "float".to_owned(),
+        kind: ViewKind::Float,
         title: Some(PANEL_TITLE.to_owned()),
         width: Some(74),
         height: Some(68),
@@ -136,77 +135,103 @@ pub fn build_setup_transcript(snapshot: &PanelSnapshot) -> String {
 fn push_state_lines(lines: &mut Vec<Vec<Span>>, state: &BridgeState) {
     match state {
         BridgeState::Starting => {
-            lines.push(vec![span("Status:  ", "muted"), span("starting", "info")]);
-            lines.push(vec![span("Socket:  ", "muted"), span("none", "muted")]);
+            lines.push(vec![
+                span("Status:  ", Style::Muted),
+                span("starting", Style::Info),
+            ]);
+            lines.push(vec![
+                span("Socket:  ", Style::Muted),
+                span("none", Style::Muted),
+            ]);
         }
         BridgeState::Listening(socket) => {
-            lines.push(vec![span("Status:  ", "muted"), span("listening", "ok")]);
             lines.push(vec![
-                span("Socket:  ", "muted"),
-                span(&socket.display().to_string(), "accent"),
+                span("Status:  ", Style::Muted),
+                span("listening", Style::Ok),
+            ]);
+            lines.push(vec![
+                span("Socket:  ", Style::Muted),
+                span(&socket.display().to_string(), Style::Accent),
             ]);
         }
         BridgeState::Stopped => {
-            lines.push(vec![span("Status:  ", "muted"), span("stopped", "warn")]);
-            lines.push(vec![span("Socket:  ", "muted"), span("none", "muted")]);
+            lines.push(vec![
+                span("Status:  ", Style::Muted),
+                span("stopped", Style::Warn),
+            ]);
+            lines.push(vec![
+                span("Socket:  ", Style::Muted),
+                span("none", Style::Muted),
+            ]);
         }
         BridgeState::Error(msg) => {
-            lines.push(vec![span("Status:  ", "muted"), span("error", "error")]);
-            lines.push(vec![span("Socket:  ", "muted"), span("none", "muted")]);
+            lines.push(vec![
+                span("Status:  ", Style::Muted),
+                span("error", Style::Error),
+            ]);
+            lines.push(vec![
+                span("Socket:  ", Style::Muted),
+                span("none", Style::Muted),
+            ]);
             lines.push(Vec::new());
-            lines.push(vec![span("Error details", "error")]);
+            lines.push(vec![span("Error details", Style::Error)]);
             for chunk in wrap_text(msg, 66) {
-                lines.push(vec![span(&format!("  {chunk}"), "warn")]);
+                lines.push(vec![span(&format!("  {chunk}"), Style::Warn)]);
             }
         }
     }
 }
 
 fn push_client_lines(lines: &mut Vec<Vec<Span>>, clients: &[String]) {
-    let count_style = if clients.is_empty() { "muted" } else { "ok" };
+    let count_style = if clients.is_empty() {
+        Style::Muted
+    } else {
+        Style::Ok
+    };
     lines.push(vec![
-        span("Clients: ", "muted"),
+        span("Clients: ", Style::Muted),
         span(&clients.len().to_string(), count_style),
     ]);
     if clients.is_empty() {
-        lines.push(vec![span("  (none connected)", "muted")]);
+        lines.push(vec![span("  (none connected)", Style::Muted)]);
     } else {
         for client in clients {
-            lines.push(vec![span(&format!("  - {client}"), "normal")]);
+            lines.push(vec![span(&format!("  - {client}"), Style::Normal)]);
         }
     }
 }
 
 fn push_setup_summary(lines: &mut Vec<Vec<Span>>, exe_path: &str) {
-    lines.push(vec![span("Connect an MCP agent", "title")]);
+    lines.push(vec![span("Connect an MCP agent", Style::Title)]);
     lines.push(vec![
-        span("  Generic JSON: ", "muted"),
+        span("  Generic JSON: ", Style::Muted),
         span(
             &format!("\"ruvi\": {{ \"command\": \"{exe_path}\", \"args\": [\"connect\"] }}"),
-            "normal",
+            Style::Normal,
         ),
     ]);
     lines.push(vec![
-        span("  Claude Code:  ", "muted"),
+        span("  Claude Code:  ", Style::Muted),
         span(
             &format!("claude mcp add ruvi -- {} connect", shell_quote(exe_path)),
-            "normal",
+            Style::Normal,
         ),
     ]);
     lines.push(Vec::new());
     lines.push(vec![
-        span("Press ", "muted"),
-        span("c", "key"),
-        span(" (or run ", "muted"),
-        span(":Mcp setup", "accent"),
-        span(") to open a copyable setup tab.", "muted"),
+        span("Press ", Style::Muted),
+        span("c", Style::Key),
+        span(" (or run ", Style::Muted),
+        span(":Mcp setup", Style::Accent),
+        span(") to open a copyable setup tab.", Style::Muted),
     ]);
 }
 
-fn span(text: &str, style: &str) -> Span {
+fn span(text: &str, style: Style) -> Span {
     Span {
         text: text.to_owned(),
-        style: style.to_owned(),
+        style,
+        bg: None,
     }
 }
 
@@ -250,9 +275,9 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
 enum UiCommand {
     OpenOrUpdate(PanelSnapshot),
     RefreshIfOpen(PanelSnapshot),
-    Closed(u64),
+    Closed(ViewId),
     OpenSetup { root: String, text: String },
-    Notify { level: String, message: String },
+    Notify { level: Level, message: String },
 }
 
 /// Serializes plugin-to-Ruvi UI requests on a dedicated worker thread so the
@@ -279,7 +304,7 @@ impl UiWorker {
         let _ = self.tx.send(UiCommand::RefreshIfOpen(snapshot));
     }
 
-    pub fn note_closed(&self, view: u64) {
+    pub fn note_closed(&self, view: ViewId) {
         let _ = self.tx.send(UiCommand::Closed(view));
     }
 
@@ -287,16 +312,16 @@ impl UiWorker {
         let _ = self.tx.send(UiCommand::OpenSetup { root, text });
     }
 
-    pub fn notify(&self, level: &str, message: &str) {
+    pub fn notify(&self, level: Level, message: &str) {
         let _ = self.tx.send(UiCommand::Notify {
-            level: level.to_owned(),
+            level,
             message: message.to_owned(),
         });
     }
 }
 
 fn run_worker(host: &Host, rx: &mpsc::Receiver<UiCommand>) {
-    let mut panel_view: Option<u64> = None;
+    let mut panel_view: Option<ViewId> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             UiCommand::OpenOrUpdate(snapshot) => {
@@ -328,7 +353,7 @@ fn run_worker(host: &Host, rx: &mpsc::Receiver<UiCommand>) {
                 open_setup_tab(host, root, text);
             }
             UiCommand::Notify { level, message } => {
-                let params = NotifyParams { message, level };
+                let params = MessageParams { message, level };
                 if let Err(err) = host.request::<_, Value>(methods::UI_NOTIFY, &params) {
                     eprintln!("ruvi-mcp: cannot show a message: {err}");
                 }
@@ -337,7 +362,7 @@ fn run_worker(host: &Host, rx: &mpsc::Receiver<UiCommand>) {
     }
 }
 
-fn open_or_update_view(host: &Host, panel_view: &mut Option<u64>, snapshot: &PanelSnapshot) {
+fn open_or_update_view(host: &Host, panel_view: &mut Option<ViewId>, snapshot: &PanelSnapshot) {
     let view_content = build_status_view(snapshot);
     if let Some(view) = *panel_view {
         let params = UiUpdateParams {
@@ -364,6 +389,9 @@ fn open_setup_tab(host: &Host, root: String, text: String) {
         title: Some(SETUP_TAB_TITLE.to_owned()),
         focus: true,
         transcript: true,
+        chat: false,
+        home: false,
+        at_start: false,
     };
     let opened: TabOpenResult = match host.request(methods::TAB_OPEN, &params) {
         Ok(result) => result,
