@@ -294,6 +294,22 @@ fn path_escape_and_data_dir_are_blocked_by_bridge() {
     ruvi.stop();
 }
 
+fn render_view_lines(msg: &serde_json::Value) -> String {
+    msg["params"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            line.as_array()
+                .unwrap()
+                .iter()
+                .map(|span| span["text"].as_str().unwrap())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn mcp_panel_tracks_clients_disconnects_and_opens_setup_tab() {
     let dirs = dirs();
@@ -331,22 +347,11 @@ fn mcp_panel_tracks_clients_disconnects_and_opens_setup_tab() {
         assert_eq!(reply["result"], json!(null));
     }
     assert_eq!(open["params"]["kind"], "float");
-    let rendered = open["params"]["lines"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|line| {
-            line.as_array()
-                .unwrap()
-                .iter()
-                .map(|span| span["text"].as_str().unwrap())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let rendered = render_view_lines(&open);
     assert!(rendered.contains("listening"), "{rendered}");
+    let unwrapped: String = rendered.lines().map(str::trim).collect::<Vec<_>>().join("");
     assert!(
-        rendered.contains(&socket.display().to_string()),
+        unwrapped.contains(&socket.display().to_string()),
         "{rendered}"
     );
     assert!(rendered.contains("Clients: 1"), "{rendered}");
@@ -358,33 +363,38 @@ fn mcp_panel_tracks_clients_disconnects_and_opens_setup_tab() {
         "jsonrpc": "2.0", "method": "ui/key",
         "params": { "view": 3, "action": "disconnect" }
     }));
-    let updated = ruvi.expect_request("ui/update");
-    assert_eq!(updated["params"]["view"], 3);
-    let updated_text = updated["params"]["lines"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|line| {
-            line.as_array()
-                .unwrap()
-                .iter()
-                .map(|span| span["text"].as_str().unwrap())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(updated_text.contains("Clients: 0"), "{updated_text}");
-    ruvi.answer(&updated, &json!(null));
+    let mut saw_update = false;
+    let mut saw_notify = false;
+    while !(saw_update && saw_notify) {
+        let msg = ruvi.recv();
+        match msg.get("method").and_then(serde_json::Value::as_str) {
+            Some("ui/update") => {
+                assert_eq!(msg["params"]["view"], 3);
+                let updated_text = render_view_lines(&msg);
+                assert!(updated_text.contains("Clients: 0"), "{updated_text}");
+                ruvi.answer(&msg, &json!(null));
+                saw_update = true;
+            }
+            Some("ui/notify") => {
+                assert!(
+                    msg["params"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("disconnected 1 active client(s)")
+                );
+                ruvi.answer(&msg, &json!(null));
+                saw_notify = true;
+            }
+            _ => {}
+        }
+    }
 
-    // Press `c` in the panel to open the copyable read-only setup tab.
+    // Press `c` in the panel to open the copyable read-only setup tab;
+    // the panel closes only after setup succeeds.
     ruvi.send(&json!({
         "jsonrpc": "2.0", "method": "ui/key",
         "params": { "view": 3, "action": "setup" }
     }));
-    let closed = ruvi.expect_request("ui/close");
-    assert_eq!(closed["params"]["view"], 3);
-    ruvi.answer(&closed, &json!(null));
-
     let tab = ruvi.expect_request("tab/open");
     assert_eq!(tab["params"]["transcript"], true);
     ruvi.answer(&tab, &json!({ "tab": 2, "buffer": 11 }));
@@ -405,6 +415,10 @@ fn mcp_panel_tracks_clients_disconnects_and_opens_setup_tab() {
     let stream_close = ruvi.expect_request("editor/stream/close");
     assert_eq!(stream_close["params"]["cancel"], false);
     ruvi.answer(&stream_close, &json!(null));
+
+    let closed = ruvi.expect_request("ui/close");
+    assert_eq!(closed["params"]["view"], 3);
+    ruvi.answer(&closed, &json!(null));
 
     agent.close();
     ruvi.stop();
