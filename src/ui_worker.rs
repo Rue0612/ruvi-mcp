@@ -363,7 +363,7 @@ fn disconnect_question(pending: usize) -> UiConfirmParams {
     let choice = |id: &str, label: &str, shortcut| ConfirmChoice {
         id: id.to_owned(),
         label: label.to_owned(),
-        shortcut: Some(shortcut),
+        shortcut,
     };
     UiConfirmParams {
         title: "Disconnect MCP clients".to_owned(),
@@ -372,11 +372,13 @@ fn disconnect_question(pending: usize) -> UiConfirmParams {
              Disconnecting will cancel them. Continue?"
         ),
         choices: vec![
-            choice(CONFIRM_KEEP, "Keep connected", 'c'),
-            choice(CONFIRM_DISCONNECT, "Disconnect and cancel", 'd'),
+            choice(CONFIRM_KEEP, "Keep connected", Some('c')),
+            // Its key is the user's approve key.
+            choice(CONFIRM_DISCONNECT, "Disconnect and cancel", None),
         ],
         cancel_id: Some(CONFIRM_KEEP.to_owned()),
         default_id: Some(CONFIRM_KEEP.to_owned()),
+        approve_id: Some(CONFIRM_DISCONNECT.to_owned()),
         chat: None,
     }
 }
