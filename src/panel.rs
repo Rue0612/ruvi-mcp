@@ -1,4 +1,4 @@
-//! Interactive `:Mcp` floating status panel and copyable setup transcript tab.
+//! Interactive `:mcp` floating status panel and copyable setup transcript tab.
 
 use std::path::{Path, PathBuf};
 
@@ -115,7 +115,7 @@ pub fn build_setup_transcript(snapshot: &PanelSnapshot) -> String {
     );
     let socket_line = match &snapshot.state {
         BridgeState::Listening(path) => format!("Active socket: {}\n", path.display()),
-        BridgeState::Stopped => "Bridge status: stopped (run `:Mcp start` to listen)\n".to_owned(),
+        BridgeState::Stopped => "Bridge status: stopped (run `:mcp start` to listen)\n".to_owned(),
         BridgeState::Starting => "Bridge status: starting...\n".to_owned(),
         BridgeState::Error(err) => format!("Bridge error: {err}\n"),
     };
@@ -293,7 +293,7 @@ fn push_setup_summary(lines: &mut Vec<Vec<Span>>, exe_path: &str) {
         span("Press ", Style::Muted),
         span("c", Style::Key),
         span(" (or ", Style::Muted),
-        span(":Mcp setup", Style::Accent),
+        span(":mcp setup", Style::Accent),
         span(") for a copyable setup tab.", Style::Muted),
     ]);
 }

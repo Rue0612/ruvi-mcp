@@ -142,7 +142,7 @@ fn format_bind_error_explains_path_length_limit_and_xdg_workaround() {
     assert!(is_path_too_long(&long_socket, &err));
     let message = format_bind_error(&long_socket, &err);
     assert!(message.contains("$XDG_DATA_HOME"), "{message}");
-    assert!(message.contains(":Mcp start"), "{message}");
+    assert!(message.contains(":mcp start"), "{message}");
     assert!(message.contains("`r`"), "{message}");
 
     let other_err = io::Error::new(io::ErrorKind::PermissionDenied, "permission denied");

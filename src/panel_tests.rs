@@ -137,7 +137,7 @@ fn status_view_wraps_long_paths_commands_clients_and_errors_to_56_columns() {
 
     let err_snapshot = PanelSnapshot {
         state: BridgeState::Error(
-            "cannot bind Unix socket /Users/alice/Library/ApplicationSupport/ruvi/plugin-data/ruvi-mcp/sockets/0123456789abcdef.sock: path exceeds SUN_LEN; set $XDG_DATA_HOME to a shorter directory and run :Mcp start".to_owned(),
+            "cannot bind Unix socket /Users/alice/Library/ApplicationSupport/ruvi/plugin-data/ruvi-mcp/sockets/0123456789abcdef.sock: path exceeds SUN_LEN; set $XDG_DATA_HOME to a shorter directory and run :mcp start".to_owned(),
         ),
         clients: Vec::new(),
         exe_path: long_exe.to_owned(),
