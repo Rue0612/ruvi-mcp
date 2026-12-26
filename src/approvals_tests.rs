@@ -15,7 +15,9 @@ fn question_names_the_client_and_offers_allow_or_deny() {
     let q = question("claude-code", "2.1");
     assert!(q.message.starts_with("claude-code 2.1 wants to connect"));
     let ids: Vec<&str> = q.choices.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, [ALLOW, DENY]);
+    assert_eq!(ids, [DENY, ALLOW]);
+    assert_eq!(q.choices[0].shortcut, Some('d'));
+    assert_eq!(q.choices[1].shortcut, None);
     assert_eq!(q.cancel_id, DENY);
 }
 

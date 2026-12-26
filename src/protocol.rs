@@ -170,7 +170,8 @@ pub struct NotifyParams {
 pub struct ConfirmChoice {
     pub id: String,
     pub label: String,
-    pub shortcut: char,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<char>,
 }
 
 /// `ui/confirm` parameters.

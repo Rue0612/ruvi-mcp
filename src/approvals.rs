@@ -73,8 +73,8 @@ pub fn question(client: &str, version: &str) -> ConfirmParams {
              selection and diagnostics, open files, and propose edits for you to review."
         ),
         choices: vec![
-            choice(ALLOW, "Allow this time", 'o'),
-            choice(DENY, "Deny", 'd'),
+            choice(DENY, "Deny", Some('d')),
+            choice(ALLOW, "Allow this time", None),
         ],
         cancel_id: DENY.to_owned(),
     }
