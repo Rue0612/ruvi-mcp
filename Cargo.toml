@@ -9,7 +9,8 @@ repository = "https://github.com/Rue0612/ruvi-mcp"
 publish = false
 
 [dependencies]
-ruvi-plugin-sdk = { version = "0.3.0", git = "https://github.com/Rue0612/ruvi", branch = "stitch/extract-ruvi-plugin-sdk-jm0-ebf7928a-2124-4986-b166-01b1986ee8e6" }
+# Pinned to a commit on Ruvi's main, so it only moves when this line changes.
+ruvi-plugin-sdk = { version = "0.3.0", git = "https://github.com/Rue0612/ruvi", rev = "cd6722ddb8aecc4af66e2296fa43a5d7a7c90e67" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
