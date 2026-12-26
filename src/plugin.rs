@@ -212,7 +212,7 @@ impl Plugin {
                 } else {
                     Level::Info
                 };
-                self.tell_user(level, &format!(":{}: {message}", run.name));
+                self.tell_user(level, &message);
             }
             "stop" => {
                 let stopped = self.stop_listener();
@@ -221,7 +221,7 @@ impl Plugin {
                 } else {
                     "listener is already stopped"
                 };
-                self.tell_user(Level::Info, &format!(":{}: {msg}", run.name));
+                self.tell_user(Level::Info, msg);
             }
             "disconnect" => {
                 let count = self.disconnect_clients();
@@ -230,7 +230,7 @@ impl Plugin {
                 } else {
                     format!("disconnected {count} active client(s)")
                 };
-                self.tell_user(Level::Info, &format!(":{}: {msg}", run.name));
+                self.tell_user(Level::Info, &msg);
             }
             other => {
                 return Err(HostError {
