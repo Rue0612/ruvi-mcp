@@ -235,6 +235,10 @@ fn mcp_subcommands_open_panel_setup_tab_and_control_listener() {
     plugin.handle(
         &json!({ "id": 13, "method": "command/run", "params": { "name": "Mcp", "args": "stop" } }),
     );
+    let stop_notify = recv_request(&rx, methods::UI_NOTIFY);
+    assert_eq!(stop_notify["params"]["level"], "info");
+    assert_eq!(stop_notify["params"]["message"], "listener stopped");
+    plugin.handle(&json!({ "id": stop_notify["id"], "result": null }));
     assert!(plugin.socket.is_none());
     assert!(!first_socket.exists());
     assert_eq!(plugin.bridge_state(), BridgeState::Stopped);
@@ -242,6 +246,14 @@ fn mcp_subcommands_open_panel_setup_tab_and_control_listener() {
     plugin.handle(
         &json!({ "id": 14, "method": "command/run", "params": { "name": "Mcp", "args": "start" } }),
     );
+    let start_notify = recv_request(&rx, methods::UI_NOTIFY);
+    assert_eq!(start_notify["params"]["level"], "info");
+    let start_msg = start_notify["params"]["message"].as_str().unwrap();
+    assert!(
+        start_msg.starts_with("listening on "),
+        "expected unprefixed start message, got: {start_msg}"
+    );
+    plugin.handle(&json!({ "id": start_notify["id"], "result": null }));
     assert!(plugin.socket.is_some());
     assert!(matches!(plugin.bridge_state(), BridgeState::Listening(_)));
 
