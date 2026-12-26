@@ -47,7 +47,8 @@ fn without_listen_local_the_plugin_does_not_listen_and_says_why() {
     let (mut plugin, rx) = plugin();
     let data = tempfile::tempdir().unwrap();
     plugin.handle(&json!({ "id": 1, "method": "initialize", "params": {
-        "protocolVersion": 1, "granted": ["editor-read"], "dataDir": data.path() } }));
+        "protocolVersion": 1, "ruviVersion": "0.1.0", "name": "ruvi-mcp",
+        "granted": ["editor-read"], "dataDir": data.path() } }));
     let _ = rx.recv();
     plugin.handle(&json!({ "method": "initialized" }));
     let logged = rx.recv().unwrap();
@@ -69,9 +70,10 @@ fn without_listen_local_the_plugin_does_not_listen_and_says_why() {
 fn exit_stops_the_loop_and_shutdown_removes_the_socket() {
     let (mut plugin, rx) = plugin();
     let data = tempfile::tempdir_in("/tmp").unwrap();
-    let granted: Vec<&str> = REQUIRED_GRANTS.to_vec();
+    let granted: Vec<&str> = REQUIRED_GRANTS.iter().map(|c| c.name()).collect();
     plugin.handle(&json!({ "id": 1, "method": "initialize", "params": {
-        "protocolVersion": 1, "granted": granted, "dataDir": data.path(), "root": "/p" } }));
+        "protocolVersion": 1, "ruviVersion": "0.1.0", "name": "ruvi-mcp",
+        "granted": granted, "dataDir": data.path(), "root": "/p" } }));
     let _ = rx.recv();
     plugin.handle(&json!({ "method": "initialized" }));
     let socket = plugin.socket.clone().expect("listening");
@@ -176,9 +178,10 @@ fn recv_request(rx: &mpsc::Receiver<Value>, expected_method: &str) -> Value {
 }
 
 fn init_with_grants(plugin: &mut Plugin, rx: &mpsc::Receiver<Value>, data_dir: &Path, root: &Path) {
-    let granted: Vec<&str> = REQUIRED_GRANTS.to_vec();
+    let granted: Vec<&str> = REQUIRED_GRANTS.iter().map(|c| c.name()).collect();
     plugin.handle(&json!({ "id": 1, "method": "initialize", "params": {
-        "protocolVersion": 1, "granted": granted, "dataDir": data_dir, "root": root } }));
+        "protocolVersion": 1, "ruviVersion": "0.1.0", "name": "ruvi-mcp",
+        "granted": granted, "dataDir": data_dir, "root": root } }));
     let _ = rx.recv().unwrap();
     plugin.handle(&json!({ "method": "initialized" }));
 }

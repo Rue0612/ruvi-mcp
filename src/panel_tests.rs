@@ -22,7 +22,7 @@ fn status_view_shows_listening_state_clients_and_keys() {
         exe_path: "/usr/local/bin/ruvi-mcp".to_owned(),
     };
     let view = build_status_view(&snapshot);
-    assert_eq!(view.kind, "float");
+    assert_eq!(view.kind, ViewKind::Float);
     assert_eq!(view.title.as_deref(), Some(PANEL_TITLE));
     assert!(!view.list);
 
