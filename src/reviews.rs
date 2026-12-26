@@ -7,25 +7,25 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::protocol::ReviewResolved;
+use ruvi_plugin_sdk::protocol::{ReviewId, ReviewResolvedParams};
 
 /// Single-slot capacity for a review resolution notification.
 const REVIEW_CHANNEL_CAPACITY: usize = 1;
 
 enum Slot {
-    Waiting(SyncSender<ReviewResolved>),
-    Done(ReviewResolved),
+    Waiting(SyncSender<ReviewResolvedParams>),
+    Done(ReviewResolvedParams),
 }
 
 /// Open reviews proposed by this plugin.
 #[derive(Clone, Default)]
 pub struct Reviews {
-    slots: Arc<Mutex<HashMap<u64, Slot>>>,
+    slots: Arc<Mutex<HashMap<ReviewId, Slot>>>,
 }
 
 impl Reviews {
     /// Records the user's decision on a review.
-    pub fn resolve(&self, resolved: ReviewResolved) {
+    pub fn resolve(&self, resolved: ReviewResolvedParams) {
         let mut slots = self.lock();
         match slots.remove(&resolved.review) {
             Some(Slot::Waiting(tx)) => {
@@ -41,7 +41,7 @@ impl Reviews {
     /// Waits for the user's decision on `review`. `None` when the plugin
     /// stops first.
     #[must_use]
-    pub fn wait(&self, review: u64) -> Option<ReviewResolved> {
+    pub fn wait(&self, review: ReviewId) -> Option<ReviewResolvedParams> {
         let rx = {
             let mut slots = self.lock();
             if let Some(Slot::Done(resolved)) = slots.remove(&review) {
@@ -59,7 +59,7 @@ impl Reviews {
         self.lock().clear();
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<u64, Slot>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<ReviewId, Slot>> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

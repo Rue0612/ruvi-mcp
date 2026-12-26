@@ -3,7 +3,7 @@
 //! Nothing is remembered. A client only gives its name, which any program of
 //! the same user can copy, so a saved approval would let that program in too.
 
-use crate::protocol::{ConfirmChoice, ConfirmParams};
+use ruvi_plugin_sdk::protocol::{ConfirmChoice, UiConfirmParams};
 
 /// Choice ids of the approval question.
 pub const ALLOW: &str = "once";
@@ -59,14 +59,14 @@ pub fn format_client_label(client: &str, version: &str) -> String {
 
 /// The question shown in Ruvi for a connecting client.
 #[must_use]
-pub fn question(client: &str, version: &str) -> ConfirmParams {
+pub fn question(client: &str, version: &str) -> UiConfirmParams {
     let choice = |id: &str, label: &str, shortcut| ConfirmChoice {
         id: id.to_owned(),
         label: label.to_owned(),
-        shortcut,
+        shortcut: Some(shortcut),
     };
     let label = format_client_label(client, version);
-    ConfirmParams {
+    UiConfirmParams {
         title: "New MCP client".to_owned(),
         message: format!(
             "{label} wants to connect to Ruvi. It could read your open buffers, \
@@ -76,7 +76,9 @@ pub fn question(client: &str, version: &str) -> ConfirmParams {
             choice(ALLOW, "Allow this time", 'o'),
             choice(DENY, "Deny", 'd'),
         ],
-        cancel_id: DENY.to_owned(),
+        cancel_id: Some(DENY.to_owned()),
+        default_id: None,
+        chat: None,
     }
 }
 
