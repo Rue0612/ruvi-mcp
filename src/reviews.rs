@@ -54,6 +54,15 @@ impl Reviews {
         rx.recv().ok()
     }
 
+    /// Returns the number of edit reviews currently waiting for a user decision.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.lock()
+            .values()
+            .filter(|slot| matches!(slot, Slot::Waiting(_)))
+            .count()
+    }
+
     /// Wakes all blocked review waiters with `None` when the plugin stops.
     pub fn cancel_all(&self) {
         self.lock().clear();

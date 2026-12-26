@@ -1,22 +1,19 @@
-//! Interactive `:Mcp` floating status panel, copyable setup transcript tab,
-//! and serialized UI worker thread.
+//! Interactive `:Mcp` floating status panel and copyable setup transcript tab.
 
-use std::path::PathBuf;
-use std::sync::mpsc::{self, Sender};
-use std::thread;
+use std::path::{Path, PathBuf};
 
-use ruvi_plugin_sdk::host::Host;
-use ruvi_plugin_sdk::protocol::{
-    Level, MessageParams, Position, Span, StreamCloseParams, StreamOpenParams, StreamOpenResult,
-    StreamWriteParams, Style, TabOpenParams, TabOpenResult, UiOpenResult, UiUpdateParams, View,
-    ViewId, ViewKey, ViewKind, ViewRef, methods,
-};
-use serde_json::{Value, json};
+use ruvi_plugin_sdk::protocol::{Span, Style, View, ViewKey, ViewKind};
+use serde_json::json;
+
+pub use crate::ui_worker::UiWorker;
 
 /// Title shown in the floating status panel border.
 pub const PANEL_TITLE: &str = "MCP Bridge";
 /// Title shown on the copyable setup transcript tab.
 pub const SETUP_TAB_TITLE: &str = "MCP Setup";
+/// Usable text columns inside a 74% float on an 80-column terminal:
+/// `floor(80 * 0.74) = 59`, minus 2 border columns and 1 left padding column.
+pub const PANEL_TEXT_WIDTH: usize = 56;
 
 /// Key action ids sent back by Ruvi in `ui/key` notifications.
 pub mod actions {
@@ -41,6 +38,10 @@ pub struct PanelSnapshot {
     pub state: BridgeState,
     pub clients: Vec<String>,
     pub exe_path: String,
+    pub missing_grants: Vec<String>,
+    pub root: Option<PathBuf>,
+    pub root_is_fallback: bool,
+    pub pending_reviews: usize,
 }
 
 impl PanelSnapshot {
@@ -64,9 +65,18 @@ impl PanelSnapshot {
 #[must_use]
 pub fn build_status_view(snapshot: &PanelSnapshot) -> View {
     let mut lines = Vec::new();
-    push_state_lines(&mut lines, &snapshot.state);
+    push_state_lines(&mut lines, snapshot);
+    push_root_lines(
+        &mut lines,
+        snapshot.root.as_deref(),
+        snapshot.root_is_fallback,
+    );
+    if !snapshot.missing_grants.is_empty() {
+        lines.push(Vec::new());
+        push_missing_grants_lines(&mut lines, &snapshot.missing_grants);
+    }
     lines.push(Vec::new());
-    push_client_lines(&mut lines, &snapshot.clients);
+    push_client_lines(&mut lines, &snapshot.clients, snapshot.pending_reviews);
     lines.push(Vec::new());
     push_setup_summary(&mut lines, &snapshot.exe_path);
 
@@ -74,11 +84,11 @@ pub fn build_status_view(snapshot: &PanelSnapshot) -> View {
         kind: ViewKind::Float,
         title: Some(PANEL_TITLE.to_owned()),
         width: Some(74),
-        height: Some(68),
+        height: Some(82),
         lines,
         list: false,
         keys: vec![
-            view_key("c", actions::SETUP, "setup tab"),
+            view_key("c", actions::SETUP, "setup"),
             view_key("r", actions::START, "start/retry"),
             view_key("s", actions::STOP, "stop"),
             view_key("d", actions::DISCONNECT, "disconnect"),
@@ -109,6 +119,14 @@ pub fn build_setup_transcript(snapshot: &PanelSnapshot) -> String {
         BridgeState::Starting => "Bridge status: starting...\n".to_owned(),
         BridgeState::Error(err) => format!("Bridge error: {err}\n"),
     };
+    let root_line = match (&snapshot.root, snapshot.root_is_fallback) {
+        (Some(path), true) => format!(
+            "Bound root: {} (fallback: no project root; auto-match disabled)\n",
+            path.display()
+        ),
+        (Some(path), false) => format!("Bound root: {}\n", path.display()),
+        (None, _) => String::new(),
+    };
 
     format!(
         "# Ruvi MCP Setup\n\
@@ -126,14 +144,16 @@ pub fn build_setup_transcript(snapshot: &PanelSnapshot) -> String {
          ## Connection details\n\
          \n\
          {socket_line}\
+         {root_line}\
          Agents connect automatically to the Ruvi instance whose project contains\n\
          their working directory. To target a specific socket, pass `--socket <path>`\n\
          or set `RUVI_MCP_SOCKET`.\n"
     )
 }
 
-fn push_state_lines(lines: &mut Vec<Vec<Span>>, state: &BridgeState) {
-    match state {
+fn push_state_lines(lines: &mut Vec<Vec<Span>>, snapshot: &PanelSnapshot) {
+    let degraded = !snapshot.missing_grants.is_empty();
+    match &snapshot.state {
         BridgeState::Starting => {
             lines.push(vec![
                 span("Status:  ", Style::Muted),
@@ -145,14 +165,23 @@ fn push_state_lines(lines: &mut Vec<Vec<Span>>, state: &BridgeState) {
             ]);
         }
         BridgeState::Listening(socket) => {
-            lines.push(vec![
-                span("Status:  ", Style::Muted),
-                span("listening", Style::Ok),
-            ]);
-            lines.push(vec![
-                span("Socket:  ", Style::Muted),
-                span(&socket.display().to_string(), Style::Accent),
-            ]);
+            if degraded {
+                lines.push(vec![
+                    span("Status:  ", Style::Muted),
+                    span("degraded (missing grants)", Style::Warn),
+                ]);
+            } else {
+                lines.push(vec![
+                    span("Status:  ", Style::Muted),
+                    span("listening", Style::Ok),
+                ]);
+            }
+            push_labeled_value(
+                lines,
+                "Socket:  ",
+                &socket.display().to_string(),
+                Style::Accent,
+            );
         }
         BridgeState::Stopped => {
             lines.push(vec![
@@ -175,14 +204,54 @@ fn push_state_lines(lines: &mut Vec<Vec<Span>>, state: &BridgeState) {
             ]);
             lines.push(Vec::new());
             lines.push(vec![span("Error details", Style::Error)]);
-            for chunk in wrap_text(msg, 66) {
-                lines.push(vec![span(&format!("  {chunk}"), Style::Warn)]);
-            }
+            push_indented_wrapped(lines, "  ", msg, Style::Warn);
         }
     }
 }
 
-fn push_client_lines(lines: &mut Vec<Vec<Span>>, clients: &[String]) {
+fn push_root_lines(lines: &mut Vec<Vec<Span>>, root: Option<&Path>, is_fallback: bool) {
+    let Some(root) = root else {
+        lines.push(vec![
+            span("Root:    ", Style::Muted),
+            span("none", Style::Muted),
+        ]);
+        return;
+    };
+    let style = if is_fallback {
+        Style::Warn
+    } else {
+        Style::Normal
+    };
+    push_labeled_value(lines, "Root:    ", &root.display().to_string(), style);
+    if is_fallback {
+        push_indented_wrapped(
+            lines,
+            "  ",
+            "Fallback: no project root; using data directory.",
+            Style::Warn,
+        );
+        push_indented_wrapped(
+            lines,
+            "  ",
+            "Auto-match unavailable; pass --socket or set RUVI_MCP_SOCKET.",
+            Style::Muted,
+        );
+    }
+}
+
+fn push_missing_grants_lines(lines: &mut Vec<Vec<Span>>, missing_grants: &[String]) {
+    lines.push(vec![span("Warning: missing grants", Style::Warn)]);
+    let list = format!("Missing: {}", missing_grants.join(", "));
+    push_indented_wrapped(lines, "  ", &list, Style::Warn);
+    push_indented_wrapped(
+        lines,
+        "  ",
+        "Add to allow in [plugin.ruvi-mcp] (:help plugin-api).",
+        Style::Muted,
+    );
+}
+
+fn push_client_lines(lines: &mut Vec<Vec<Span>>, clients: &[String], pending_reviews: usize) {
     let count_style = if clients.is_empty() {
         Style::Muted
     } else {
@@ -196,35 +265,80 @@ fn push_client_lines(lines: &mut Vec<Vec<Span>>, clients: &[String]) {
         lines.push(vec![span("  (none connected)", Style::Muted)]);
     } else {
         for client in clients {
-            lines.push(vec![span(&format!("  - {client}"), Style::Normal)]);
+            push_prefixed_wrapped(lines, "  - ", "    ", client, Style::Normal);
         }
+    }
+    if pending_reviews > 0 {
+        lines.push(vec![
+            span("Reviews: ", Style::Muted),
+            span(
+                &format!("{pending_reviews} pending (d will cancel)"),
+                Style::Warn,
+            ),
+        ]);
     }
 }
 
 fn push_setup_summary(lines: &mut Vec<Vec<Span>>, exe_path: &str) {
+    let json_line = format!("\"ruvi\": {{ \"command\": \"{exe_path}\", \"args\": [\"connect\"] }}");
+    let claude_line = format!("claude mcp add ruvi -- {} connect", shell_quote(exe_path));
+
     lines.push(vec![span("Connect an MCP agent", Style::Title)]);
-    lines.push(vec![
-        span("  Generic JSON: ", Style::Muted),
-        span(
-            &format!("\"ruvi\": {{ \"command\": \"{exe_path}\", \"args\": [\"connect\"] }}"),
-            Style::Normal,
-        ),
-    ]);
-    lines.push(vec![
-        span("  Claude Code:  ", Style::Muted),
-        span(
-            &format!("claude mcp add ruvi -- {} connect", shell_quote(exe_path)),
-            Style::Normal,
-        ),
-    ]);
+    lines.push(vec![span("Generic JSON:", Style::Muted)]);
+    push_indented_wrapped(lines, "  ", &json_line, Style::Normal);
+    lines.push(vec![span("Claude Code:", Style::Muted)]);
+    push_indented_wrapped(lines, "  ", &claude_line, Style::Normal);
     lines.push(Vec::new());
     lines.push(vec![
         span("Press ", Style::Muted),
         span("c", Style::Key),
-        span(" (or run ", Style::Muted),
+        span(" (or ", Style::Muted),
         span(":Mcp setup", Style::Accent),
-        span(") to open a copyable setup tab.", Style::Muted),
+        span(") for a copyable setup tab.", Style::Muted),
     ]);
+}
+
+/// Renders `label` followed by `value`, wrapping continuation lines with a
+/// two-space indent so every line fits within [`PANEL_TEXT_WIDTH`].
+fn push_labeled_value(lines: &mut Vec<Vec<Span>>, label: &str, value: &str, value_style: Style) {
+    let first_width = PANEL_TEXT_WIDTH.saturating_sub(label.chars().count());
+    let cont_indent = "  ";
+    let cont_width = PANEL_TEXT_WIDTH.saturating_sub(cont_indent.len());
+    let wrapped = wrap_with_widths(value, first_width, cont_width);
+    if wrapped.is_empty() {
+        lines.push(vec![span(label, Style::Muted)]);
+        return;
+    }
+    lines.push(vec![
+        span(label, Style::Muted),
+        span(&wrapped[0], value_style),
+    ]);
+    for chunk in &wrapped[1..] {
+        lines.push(vec![span(&format!("{cont_indent}{chunk}"), value_style)]);
+    }
+}
+
+fn push_indented_wrapped(lines: &mut Vec<Vec<Span>>, indent: &str, text: &str, style: Style) {
+    let width = PANEL_TEXT_WIDTH.saturating_sub(indent.chars().count());
+    for chunk in wrap_text(text, width) {
+        lines.push(vec![span(&format!("{indent}{chunk}"), style)]);
+    }
+}
+
+fn push_prefixed_wrapped(
+    lines: &mut Vec<Vec<Span>>,
+    first_prefix: &str,
+    cont_prefix: &str,
+    text: &str,
+    style: Style,
+) {
+    let first_width = PANEL_TEXT_WIDTH.saturating_sub(first_prefix.chars().count());
+    let cont_width = PANEL_TEXT_WIDTH.saturating_sub(cont_prefix.chars().count());
+    let wrapped = wrap_with_widths(text, first_width, cont_width);
+    for (idx, chunk) in wrapped.into_iter().enumerate() {
+        let prefix = if idx == 0 { first_prefix } else { cont_prefix };
+        lines.push(vec![span(&format!("{prefix}{chunk}"), style)]);
+    }
 }
 
 fn span(text: &str, style: Style) -> Span {
@@ -254,16 +368,40 @@ fn shell_quote(path: &str) -> String {
 }
 
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    wrap_with_widths(text, width, width)
+}
+
+fn wrap_with_widths(text: &str, first_width: usize, cont_width: usize) -> Vec<String> {
+    if first_width == 0 || cont_width == 0 {
+        return Vec::new();
+    }
     let mut lines = Vec::new();
     let mut current = String::new();
+    let mut limit = first_width;
     for word in text.split_whitespace() {
-        if !current.is_empty() && current.chars().count() + 1 + word.chars().count() > width {
+        let word_len = word.chars().count();
+        if !current.is_empty() && current.chars().count() + 1 + word_len > limit {
             lines.push(std::mem::take(&mut current));
+            limit = cont_width;
         }
-        if !current.is_empty() {
-            current.push(' ');
+        if word_len <= limit {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+            continue;
         }
-        current.push_str(word);
+        let mut rest = word;
+        while !rest.is_empty() {
+            let (chunk, tail) = split_long_token(rest, limit);
+            if tail.is_empty() {
+                current.push_str(chunk);
+            } else {
+                lines.push(chunk.to_owned());
+                limit = cont_width;
+            }
+            rest = tail;
+        }
     }
     if !current.is_empty() {
         lines.push(current);
@@ -271,166 +409,28 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Commands processed sequentially by [`UiWorker`] off the stdin reader thread.
-enum UiCommand {
-    OpenOrUpdate(PanelSnapshot),
-    RefreshIfOpen(PanelSnapshot),
-    Closed(ViewId),
-    OpenSetup { root: String, text: String },
-    Notify { level: Level, message: String },
-}
-
-/// Serializes plugin-to-Ruvi UI requests on a dedicated worker thread so the
-/// stdin reader loop never blocks waiting on [`Host::request`].
-#[derive(Clone)]
-pub struct UiWorker {
-    tx: Sender<UiCommand>,
-}
-
-impl UiWorker {
-    /// Spawns the UI worker thread backed by `host`.
-    #[must_use]
-    pub fn spawn(host: Host) -> Self {
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || run_worker(&host, &rx));
-        Self { tx }
-    }
-
-    pub fn open_or_update(&self, snapshot: PanelSnapshot) {
-        let _ = self.tx.send(UiCommand::OpenOrUpdate(snapshot));
-    }
-
-    pub fn refresh_if_open(&self, snapshot: PanelSnapshot) {
-        let _ = self.tx.send(UiCommand::RefreshIfOpen(snapshot));
-    }
-
-    pub fn note_closed(&self, view: ViewId) {
-        let _ = self.tx.send(UiCommand::Closed(view));
-    }
-
-    pub fn open_setup(&self, root: String, text: String) {
-        let _ = self.tx.send(UiCommand::OpenSetup { root, text });
-    }
-
-    pub fn notify(&self, level: Level, message: &str) {
-        let _ = self.tx.send(UiCommand::Notify {
-            level,
-            message: message.to_owned(),
-        });
-    }
-}
-
-fn run_worker(host: &Host, rx: &mpsc::Receiver<UiCommand>) {
-    let mut panel_view: Option<ViewId> = None;
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            UiCommand::OpenOrUpdate(snapshot) => {
-                open_or_update_view(host, &mut panel_view, &snapshot);
-            }
-            UiCommand::RefreshIfOpen(snapshot) => {
-                if let Some(view) = panel_view {
-                    let params = UiUpdateParams {
-                        view,
-                        content: build_status_view(&snapshot),
-                    };
-                    if host
-                        .request::<_, Value>(methods::UI_UPDATE, &params)
-                        .is_err()
-                    {
-                        panel_view = None;
-                    }
-                }
-            }
-            UiCommand::Closed(view) => {
-                if panel_view == Some(view) {
-                    panel_view = None;
-                }
-            }
-            UiCommand::OpenSetup { root, text } => {
-                if let Some(view) = panel_view.take() {
-                    let _ = host.request::<_, Value>(methods::UI_CLOSE, &ViewRef { view });
-                }
-                open_setup_tab(host, root, text);
-            }
-            UiCommand::Notify { level, message } => {
-                let params = MessageParams { message, level };
-                if let Err(err) = host.request::<_, Value>(methods::UI_NOTIFY, &params) {
-                    eprintln!("ruvi-mcp: cannot show a message: {err}");
-                }
-            }
+/// Splits an unbroken token into a prefix of at most `width` characters and
+/// the remaining suffix, preferring to break right after `/`, `,`, or `:`.
+fn split_long_token(token: &str, width: usize) -> (&str, &str) {
+    let mut split_byte = token.len();
+    let mut preferred_byte = None;
+    let min_preferred = width / 3;
+    for (idx, (byte_pos, ch)) in token.char_indices().enumerate() {
+        if idx == width {
+            split_byte = byte_pos;
+            break;
+        }
+        if idx + 1 >= min_preferred && matches!(ch, '/' | ',' | ':') {
+            preferred_byte = Some(byte_pos + ch.len_utf8());
         }
     }
-}
-
-fn open_or_update_view(host: &Host, panel_view: &mut Option<ViewId>, snapshot: &PanelSnapshot) {
-    let view_content = build_status_view(snapshot);
-    if let Some(view) = *panel_view {
-        let params = UiUpdateParams {
-            view,
-            content: view_content.clone(),
-        };
-        if host
-            .request::<_, Value>(methods::UI_UPDATE, &params)
-            .is_ok()
-        {
-            return;
-        }
-        *panel_view = None;
+    if split_byte == token.len() {
+        return (token, "");
     }
-    match host.request::<_, UiOpenResult>(methods::UI_OPEN, &view_content) {
-        Ok(opened) => *panel_view = Some(opened.view),
-        Err(err) => eprintln!("ruvi-mcp: cannot open status panel: {err}"),
-    }
-}
-
-fn open_setup_tab(host: &Host, root: String, text: String) {
-    let params = TabOpenParams {
-        root,
-        title: Some(SETUP_TAB_TITLE.to_owned()),
-        focus: true,
-        transcript: true,
-        chat: false,
-        home: false,
-        at_start: false,
-    };
-    let opened: TabOpenResult = match host.request(methods::TAB_OPEN, &params) {
-        Ok(result) => result,
-        Err(err) => {
-            eprintln!("ruvi-mcp: cannot open setup tab: {err}");
-            return;
-        }
-    };
-    let Some(buffer) = opened.buffer else {
-        eprintln!("ruvi-mcp: setup tab opened without a transcript buffer");
-        return;
-    };
-    let stream_open = StreamOpenParams {
-        buffer,
-        at: Position { line: 0, col: 0 },
-    };
-    let stream: StreamOpenResult = match host.request(methods::EDITOR_STREAM_OPEN, &stream_open) {
-        Ok(result) => result,
-        Err(err) => {
-            eprintln!("ruvi-mcp: cannot open setup stream: {err}");
-            return;
-        }
-    };
-    let write_ok = host
-        .request::<_, Value>(
-            methods::EDITOR_STREAM_WRITE,
-            &StreamWriteParams {
-                stream: stream.stream,
-                text,
-            },
-        )
-        .is_ok();
-    let _ = host.request::<_, Value>(
-        methods::EDITOR_STREAM_CLOSE,
-        &StreamCloseParams {
-            stream: stream.stream,
-            cancel: !write_ok,
-        },
-    );
+    let cut = preferred_byte
+        .filter(|&b| b <= split_byte)
+        .unwrap_or(split_byte);
+    token.split_at(cut)
 }
 
 #[cfg(test)]
