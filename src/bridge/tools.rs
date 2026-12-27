@@ -190,7 +190,23 @@ impl Bridge {
     }
 
     fn resolve(&self, raw: &str) -> Result<PathBuf, String> {
-        buffers::resolve(self.session.root.as_deref(), &self.session.data_dir, raw)
+        if raw.is_empty() {
+            return Err("path must not be empty".to_owned());
+        }
+        if raw.contains('\0') {
+            return Err("path contains a null byte".to_owned());
+        }
+        let resolved_root = self
+            .session
+            .resolved_root()
+            .transpose()
+            .map_err(str::to_owned)?;
+        let resolved_data_dir = self
+            .session
+            .resolved_data_dir()
+            .transpose()
+            .map_err(str::to_owned)?;
+        buffers::resolve_pre_resolved(resolved_root, resolved_data_dir, raw)
     }
 
     fn state(&self) -> Result<EditorStateResult, String> {
@@ -214,7 +230,7 @@ impl Bridge {
             return Ok((state.active, path));
         };
         let path = self.resolve(raw)?;
-        buffers::find(state, &path)
+        buffers::find_resolved(state, &path, self.session.root_pair())
             .map(|b| (b.buffer, Some(path.clone())))
             .ok_or_else(|| {
                 format!(

@@ -218,10 +218,7 @@ impl Plugin {
             root_is_fallback,
         };
         self.granted = params.granted;
-        self.session = Some(Session {
-            root: params.root,
-            data_dir: params.data_dir,
-        });
+        self.session = Some(Session::new(params.root, params.data_dir));
     }
 
     fn run_command(&mut self, run: &CommandRunParams) {
