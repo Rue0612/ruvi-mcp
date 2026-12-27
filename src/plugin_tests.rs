@@ -98,10 +98,7 @@ fn accept_loop_enforces_connection_cap_and_releases_permits() {
     let listener = UnixListener::bind(&sock_path).unwrap();
     let owner = harden_socket(&sock_path).unwrap();
     let (tx, _rx) = mpsc::sync_channel(HOST_CHANNEL_CAPACITY);
-    let session = Session {
-        root: Some(tmp.path().to_path_buf()),
-        data_dir: tmp.path().to_path_buf(),
-    };
+    let session = Session::new(Some(tmp.path().to_path_buf()), tmp.path().to_path_buf());
     let stop_flag = Arc::new(AtomicBool::new(false));
     let ctx = AcceptContext {
         peers: PeerCheck::new(owner).unwrap(),
