@@ -158,9 +158,14 @@ impl UiWorker {
     }
 }
 
+struct CachedSetupTab {
+    tab: TabRef,
+    text: String,
+}
+
 fn run_worker(host: &Host, rx: &Receiver<UiCommand>) {
     let mut panel_view: Option<ViewId> = None;
-    let mut setup_tab: Option<TabRef> = None;
+    let mut setup_tab: Option<CachedSetupTab> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             UiCommand::OpenOrUpdate(snapshot) => {
@@ -245,13 +250,21 @@ fn close_panel(host: &Host, panel_view: &mut Option<ViewId>) {
 fn handle_open_setup(
     host: &Host,
     panel_view: &mut Option<ViewId>,
-    setup_tab: &mut Option<TabRef>,
+    setup_tab: &mut Option<CachedSetupTab>,
     root: String,
     text: String,
 ) {
-    if let Some(tab) = *setup_tab {
+    if let Some(cached) = setup_tab.as_ref()
+        && cached.text == text
+    {
         if host
-            .request::<_, Value>(methods::TAB_FOCUS, &TabFocusParams { tab, block: None })
+            .request::<_, Value>(
+                methods::TAB_FOCUS,
+                &TabFocusParams {
+                    tab: cached.tab,
+                    block: None,
+                },
+            )
             .is_ok()
         {
             close_panel(host, panel_view);
@@ -259,9 +272,9 @@ fn handle_open_setup(
         }
         *setup_tab = None;
     }
-    match open_setup_tab(host, root, text) {
+    match open_setup_tab(host, root, &text) {
         Ok(tab) => {
-            *setup_tab = Some(tab);
+            *setup_tab = Some(CachedSetupTab { tab, text });
             close_panel(host, panel_view);
         }
         Err(err) => {
@@ -270,7 +283,7 @@ fn handle_open_setup(
     }
 }
 
-fn open_setup_tab(host: &Host, root: String, text: String) -> Result<TabRef, String> {
+fn open_setup_tab(host: &Host, root: String, text: &str) -> Result<TabRef, String> {
     let params = TabOpenParams {
         root,
         title: Some(SETUP_TAB_TITLE.to_owned()),
@@ -297,7 +310,7 @@ fn open_setup_tab(host: &Host, root: String, text: String) -> Result<TabRef, Str
         methods::EDITOR_STREAM_WRITE,
         &StreamWriteParams {
             stream: stream.stream,
-            text,
+            text: text.to_owned(),
         },
     ) {
         let _ = host.request::<_, Value>(

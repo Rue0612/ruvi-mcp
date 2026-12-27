@@ -68,3 +68,47 @@ fn cancel_all_wakes_blocked_waiters_with_none() {
     reviews.cancel_all();
     assert_eq!(waiter.join().unwrap(), None);
 }
+
+#[test]
+fn on_change_fires_outside_lock_when_pending_count_changes() {
+    let reviews = Reviews::default();
+    let (tx, rx) = mpsc::channel();
+    let observed = reviews.clone();
+    reviews.set_on_change(Arc::new(move || {
+        let _ = tx.send(observed.pending_count());
+    }));
+
+    // Waiting increments pending count and fires the hook without deadlocking.
+    let waiter1 = thread::spawn({
+        let reviews = reviews.clone();
+        move || reviews.wait(ReviewId(10))
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+    // Resolving a waiting review decrements pending count and fires the hook.
+    reviews.resolve(resolved(10, ReviewDecision::Accepted));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+    assert_eq!(
+        waiter1.join().unwrap(),
+        Some(resolved(10, ReviewDecision::Accepted))
+    );
+
+    // Early resolution + immediate wait + empty cancel_all do not change pending count.
+    reviews.resolve(resolved(11, ReviewDecision::Rejected));
+    assert_eq!(
+        reviews.wait(ReviewId(11)),
+        Some(resolved(11, ReviewDecision::Rejected))
+    );
+    reviews.cancel_all();
+    assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
+
+    // Cancelling a waiting review fires the hook with count 0.
+    let waiter2 = thread::spawn({
+        let reviews = reviews.clone();
+        move || reviews.wait(ReviewId(12))
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    reviews.cancel_all();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+    assert_eq!(waiter2.join().unwrap(), None);
+}
