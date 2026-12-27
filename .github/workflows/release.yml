@@ -90,6 +90,9 @@ jobs:
         run: |
           ./target/${{ matrix.target }}/release/ruvi-mcp --version
           ./target/${{ matrix.target }}/release/ruvi-mcp --help
+      - name: Test
+        if: matrix.os == 'macos-latest' && matrix.runs_here
+        run: cargo test --locked
       - name: Package
         run: |
           mkdir -p dist
