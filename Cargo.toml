@@ -9,8 +9,8 @@ repository = "https://github.com/Rue0612/ruvi-mcp"
 publish = false
 
 [dependencies]
-# Pinned to a commit on Ruvi's main, so it only moves when this line changes.
-ruvi-plugin-sdk = { version = "0.3.0", git = "https://github.com/Rue0612/ruvi", rev = "618adc7bb2809a208adc348139ded92d2378f0c9" }
+# Pinned to a commit on Ruvi, so it only moves when this line changes.
+ruvi-plugin-sdk = { version = "0.3.0", git = "https://github.com/Rue0612/ruvi", rev = "bf7978bc1b7211f3f0e9512fbcdc5e60ce8a51f4" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

@@ -5,7 +5,7 @@ mod params;
 mod schemas;
 mod tools;
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -16,9 +16,12 @@ use std::time::Duration;
 
 use ruvi_plugin_sdk::framing::MAX_MESSAGE_LEN;
 use ruvi_plugin_sdk::host::Host;
+use ruvi_plugin_sdk::jsonrpc::{
+    BoundedLine, error_response, read_bounded_bytes, result_response, write_line,
+};
+use ruvi_plugin_sdk::mcp::{ClientInfo, DispatchAction, McpConfig, McpDispatcher, ServerInfo};
 use ruvi_plugin_sdk::protocol::{
-    INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
-    UiConfirmResult, methods,
+    INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, PARSE_ERROR, UiConfirmResult, methods,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,8 +29,6 @@ use serde_json::{Value, json};
 use crate::approvals;
 use crate::reviews::Reviews;
 
-/// JSON-RPC version string.
-const JSONRPC_VERSION: &str = "2.0";
 /// Latest MCP protocol version advertised by this server.
 const LATEST_MCP_VERSION: &str = "2025-06-18";
 /// MCP protocol versions negotiated verbatim when requested by a client.
@@ -45,28 +46,22 @@ const INSTRUCTIONS: &str = "Tools to work with the user's Ruvi editor. Lines and
     propose_edit opens Ruvi's review: nothing changes until the user accepts, and the call \
     answers with the user's decision.";
 
+const MCP_CONFIG: McpConfig<'static> = McpConfig {
+    server: ServerInfo {
+        name: env!("CARGO_PKG_NAME"),
+        version: env!("CARGO_PKG_VERSION"),
+    },
+    default_version: LATEST_MCP_VERSION,
+    supported_versions: SUPPORTED_MCP_VERSIONS,
+    instructions: Some(INSTRUCTIONS),
+    require_initialize: true,
+};
+
 /// What the plugin learned from Ruvi's `initialize`.
 #[derive(Clone, Debug)]
 pub struct Session {
     pub root: Option<PathBuf>,
     pub data_dir: PathBuf,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InitializeRequest {
-    #[serde(default)]
-    protocol_version: Option<String>,
-    #[serde(default)]
-    client_info: ClientInfo,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ClientInfo {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    version: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -139,10 +134,10 @@ impl Bridge {
             abort,
         };
         thread::scope(|scope| {
-            let mut initialized = false;
+            let mut dispatcher = McpDispatcher::new(MCP_CONFIG);
             let mut line = Vec::new();
             while read_line(reader, &mut line)? {
-                match self.step(&line, &mut initialized) {
+                match self.step(&line, &mut dispatcher) {
                     Step::Silent => {}
                     Step::Reply(answer) => answers.write(&answer)?,
                     Step::Call { id, params } => {
@@ -172,7 +167,7 @@ impl Bridge {
         answers.calls.fetch_add(1, Ordering::AcqRel);
         let call_id = id.clone();
         let spawned = thread::Builder::new().spawn_scoped(scope, move || {
-            let answer = response(&call_id, self.handle_tool_call(params));
+            let answer = result_response(&call_id, self.handle_tool_call(params));
             // The writer already ended the connection on an error.
             let _ = answers.write(&answer);
             answers.calls.fetch_sub(1, Ordering::AcqRel);
@@ -185,7 +180,7 @@ impl Bridge {
     }
 
     /// Decides what one line from the agent asks for.
-    fn step(&self, line: &[u8], initialized: &mut bool) -> Step {
+    fn step(&self, line: &[u8], dispatcher: &mut McpDispatcher<'_>) -> Step {
         let Ok(text) = std::str::from_utf8(line) else {
             return Step::Reply(error_response(
                 &Value::Null,
@@ -203,56 +198,13 @@ impl Bridge {
                 return Step::Reply(error_response(&Value::Null, PARSE_ERROR, &text));
             }
         };
-        let id = message.get("id").cloned();
-        let Some(method) = message.get("method").and_then(Value::as_str) else {
-            return id.map_or(Step::Silent, |id| {
-                Step::Reply(error_response(
-                    &id,
-                    INVALID_REQUEST,
-                    "JSON-RPC request must include method",
-                ))
-            });
-        };
-        let Some(id) = id else {
-            return Step::Silent;
-        };
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let outcome = match method {
-            "ping" => Ok(json!({})),
-            "initialize" => {
-                let answer = self.handle_initialize(params);
-                *initialized |= answer.is_ok();
-                answer
-            }
-            "tools/list" | "tools/call" if !*initialized => Err((
-                INVALID_REQUEST,
-                "MCP session is not initialized; call initialize first".to_owned(),
-            )),
-            "tools/list" => Ok(schemas::tools_list()),
-            "tools/call" => return Step::Call { id, params },
-            _ => Err((METHOD_NOT_FOUND, format!("unknown method {method}"))),
-        };
-        Step::Reply(response(&id, outcome))
-    }
-
-    fn handle_initialize(&self, params: Value) -> Result<Value, (i64, String)> {
-        let request: InitializeRequest = if params.is_null() {
-            InitializeRequest::default()
-        } else {
-            serde_json::from_value(params)
-                .map_err(|err| (INVALID_PARAMS, format!("invalid initialize params: {err}")))?
-        };
-        self.approve(&request.client_info)?;
-        let version = negotiate_version(request.protocol_version.as_deref());
-        Ok(json!({
-            "protocolVersion": version,
-            "capabilities": { "tools": {} },
-            "serverInfo": {
-                "name": env!("CARGO_PKG_NAME"),
-                "version": env!("CARGO_PKG_VERSION"),
-            },
-            "instructions": INSTRUCTIONS,
-        }))
+        match dispatcher.dispatch(&message, schemas::tools_list, |init| {
+            self.approve(&init.client_info)
+        }) {
+            DispatchAction::Silent => Step::Silent,
+            DispatchAction::Reply(answer) => Step::Reply(answer),
+            DispatchAction::ToolCall { id, params } => Step::Call { id, params },
+        }
     }
 
     fn handle_tool_call(&self, params: Value) -> Result<Value, (i64, String)> {
@@ -302,10 +254,8 @@ struct Answers<'a, W> {
 
 impl<W: Write> Answers<'_, W> {
     fn write(&self, answer: &Value) -> io::Result<()> {
-        let mut bytes = serde_json::to_vec(answer)?;
-        bytes.push(b'\n');
         let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        let written = writer.write_all(&bytes).and_then(|()| writer.flush());
+        let written = write_line(&mut *writer, answer);
         if written.is_err() {
             (self.abort)();
         }
@@ -315,44 +265,19 @@ impl<W: Write> Answers<'_, W> {
 
 /// Reads the next line into `line`; `false` at the end of input.
 fn read_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Result<bool> {
-    line.clear();
-    let read = reader
-        .by_ref()
-        .take((MAX_MCP_LINE_BYTES + 1) as u64)
-        .read_until(b'\n', line)?;
-    if line.len() > MAX_MCP_LINE_BYTES {
-        return Err(io::Error::new(
+    match read_bounded_bytes(reader, line, MAX_MCP_LINE_BYTES)? {
+        BoundedLine::Eof => Ok(false),
+        BoundedLine::Line(_) => Ok(true),
+        BoundedLine::TooLong => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "MCP message larger than the limit",
-        ));
+        )),
     }
-    Ok(read > 0)
 }
 
+#[cfg(test)]
 fn negotiate_version(requested: Option<&str>) -> &'static str {
-    requested
-        .and_then(|v| {
-            SUPPORTED_MCP_VERSIONS
-                .iter()
-                .copied()
-                .find(|&supported| supported == v)
-        })
-        .unwrap_or(LATEST_MCP_VERSION)
-}
-
-fn response(id: &Value, outcome: Result<Value, (i64, String)>) -> Value {
-    match outcome {
-        Ok(result) => json!({ "jsonrpc": JSONRPC_VERSION, "id": id, "result": result }),
-        Err((code, message)) => error_response(id, code, &message),
-    }
-}
-
-fn error_response(id: &Value, code: i64, message: &str) -> Value {
-    json!({
-        "jsonrpc": JSONRPC_VERSION,
-        "id": id,
-        "error": { "code": code, "message": message },
-    })
+    ruvi_plugin_sdk::mcp::negotiate_version(requested, SUPPORTED_MCP_VERSIONS, LATEST_MCP_VERSION)
 }
 
 #[cfg(test)]

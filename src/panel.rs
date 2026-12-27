@@ -87,6 +87,7 @@ pub fn build_status_view(snapshot: &PanelSnapshot) -> View {
         height: Some(82),
         lines,
         list: false,
+        cursor: None,
         keys: vec![
             view_key("c", actions::SETUP, "setup"),
             view_key("r", actions::START, "start/retry"),
