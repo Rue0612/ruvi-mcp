@@ -8,7 +8,7 @@ mod tools;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, Scope};
@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::approvals;
+use crate::buffers;
 use crate::reviews::Reviews;
 
 /// JSON-RPC version string.
@@ -45,11 +46,52 @@ const INSTRUCTIONS: &str = "Tools to work with the user's Ruvi editor. Lines and
     propose_edit opens Ruvi's review: nothing changes until the user accepts, and the call \
     answers with the user's decision.";
 
-/// What the plugin learned from Ruvi's `initialize`.
+/// What the plugin learned from Ruvi's `initialize`, together with
+/// pre-resolved session boundaries reused across MCP tool calls.
 #[derive(Clone, Debug)]
 pub struct Session {
     pub root: Option<PathBuf>,
     pub data_dir: PathBuf,
+    resolved_root: Option<Result<PathBuf, String>>,
+    resolved_data_dir: Option<Result<PathBuf, String>>,
+}
+
+impl Session {
+    /// Builds a session and pre-resolves `root` and `data_dir` once so tool
+    /// calls do not re-walk immutable session boundaries on every request.
+    #[must_use]
+    pub fn new(root: Option<PathBuf>, data_dir: PathBuf) -> Self {
+        let resolved_root = root.as_deref().map(buffers::resolve_components);
+        let resolved_data_dir =
+            (!data_dir.as_os_str().is_empty()).then(|| buffers::resolve_components(&data_dir));
+        Self {
+            root,
+            data_dir,
+            resolved_root,
+            resolved_data_dir,
+        }
+    }
+
+    pub(super) fn resolved_root(&self) -> Option<Result<&Path, &str>> {
+        self.resolved_root
+            .as_ref()
+            .map(|res| res.as_deref().map_err(String::as_str))
+    }
+
+    pub(super) fn resolved_data_dir(&self) -> Option<Result<&Path, &str>> {
+        self.resolved_data_dir
+            .as_ref()
+            .map(|res| res.as_deref().map_err(String::as_str))
+    }
+
+    /// Returns `(raw_root, resolved_root)` when the session has a valid
+    /// pre-resolved project root, allowing buffer lookups to reuse it when
+    /// `state.cwd` matches.
+    pub(super) fn root_pair(&self) -> Option<(&Path, &Path)> {
+        let raw = self.root.as_deref()?;
+        let resolved = self.resolved_root.as_ref()?.as_deref().ok()?;
+        Some((raw, resolved))
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -9,10 +9,7 @@ use super::*;
 fn test_bridge(data_dir: &std::path::Path) -> (Bridge, Host, mpsc::Receiver<Value>) {
     let (tx, rx) = mpsc::sync_channel(16);
     let host = Host::new(tx);
-    let session = Session {
-        root: Some(data_dir.to_path_buf()),
-        data_dir: data_dir.to_path_buf(),
-    };
+    let session = Session::new(Some(data_dir.to_path_buf()), data_dir.to_path_buf());
     let bridge = Bridge::new(host.clone(), session, Reviews::default());
     (bridge, host, rx)
 }
