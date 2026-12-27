@@ -1,12 +1,13 @@
 //! Which peers pass the uid check.
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
 
-use super::*;
+use ruvi_plugin_sdk::unix_socket::PeerVerifier;
 
 /// How long the peer waits before it writes.
 const WRITE_DELAY: Duration = Duration::from_millis(50);
@@ -20,8 +21,8 @@ fn my_uid() -> u32 {
 #[test]
 fn the_owner_passes_and_the_stream_still_blocks() {
     let (server, mut client) = UnixStream::pair().unwrap();
-    let check = PeerCheck::new(my_uid()).unwrap();
-    let mut server = check.verify(server).unwrap();
+    let check = PeerVerifier::new(my_uid()).unwrap();
+    let (mut server, _creds) = check.verify(server).unwrap();
     let writer = thread::spawn(move || {
         thread::sleep(WRITE_DELAY);
         client.write_all(b"hi").unwrap();
@@ -35,7 +36,7 @@ fn the_owner_passes_and_the_stream_still_blocks() {
 #[test]
 fn another_user_is_refused_and_the_connection_closes() {
     let (server, mut client) = UnixStream::pair().unwrap();
-    let check = PeerCheck::new(my_uid().wrapping_add(1)).unwrap();
+    let check = PeerVerifier::new(my_uid().wrapping_add(1)).unwrap();
     let err = check.verify(server).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(client.read(&mut [0]).unwrap(), 0);

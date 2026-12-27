@@ -8,11 +8,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use ruvi_plugin_sdk::unix_socket::PeerVerifier;
 use serde_json::json;
 
 use super::*;
 use crate::listener::{AcceptContext, MAX_MCP_CONNECTIONS, accept_loop, harden_socket};
-use crate::peer::PeerCheck;
 
 fn plugin() -> (Plugin, mpsc::Receiver<Value>) {
     let (tx, rx) = mpsc::sync_channel(HOST_CHANNEL_CAPACITY);
@@ -104,7 +104,7 @@ fn accept_loop_enforces_connection_cap_and_releases_permits() {
     };
     let stop_flag = Arc::new(AtomicBool::new(false));
     let ctx = AcceptContext {
-        peers: PeerCheck::new(owner).unwrap(),
+        peers: PeerVerifier::new(owner).unwrap(),
         stop_flag: Arc::clone(&stop_flag),
         host: Host::new(tx),
         session,
@@ -460,13 +460,27 @@ fn long_data_dir_reports_xdg_data_home_guidance() {
     fs::create_dir_all(&deep).unwrap();
 
     init_with_grants(&mut plugin, &rx, &deep, tmp.path());
-    assert!(plugin.socket.is_none());
-    match plugin.bridge_state() {
-        BridgeState::Error(msg) => {
-            assert!(msg.contains("$XDG_DATA_HOME"), "{msg}");
-            assert!(msg.contains(":mcp start"), "{msg}");
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux, `ruvi-plugin-sdk::unix_socket::bind` binds long paths via
+        // `/proc/self/fd` so users do not need to shorten `$XDG_DATA_HOME`.
+        let socket = plugin
+            .socket
+            .clone()
+            .expect("long Linux data dir should bind via /proc/self/fd");
+        assert!(socket.exists());
+        assert!(matches!(plugin.bridge_state(), BridgeState::Listening(_)));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(plugin.socket.is_none());
+        match plugin.bridge_state() {
+            BridgeState::Error(msg) => {
+                assert!(msg.contains("$XDG_DATA_HOME"), "{msg}");
+                assert!(msg.contains(":mcp start"), "{msg}");
+            }
+            other => panic!("expected path-length Error state, got {other:?}"),
         }
-        other => panic!("expected path-length Error state, got {other:?}"),
     }
 
     plugin.shutdown_all();

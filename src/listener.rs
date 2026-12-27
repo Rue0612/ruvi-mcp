@@ -1,19 +1,17 @@
 //! Unix socket listener and per-connection accept loop for the MCP bridge.
 
-use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
 use ruvi_plugin_sdk::host::Host;
+use ruvi_plugin_sdk::unix_socket::{self, PeerVerifier};
 
 use crate::bridge::{Bridge, Session};
 use crate::connections::Connections;
-use crate::peer::PeerCheck;
 use crate::reviews::Reviews;
 use crate::sockets::{self, SocketInfo};
 
@@ -34,7 +32,7 @@ impl ListenerHandle {
         self.stop_flag.store(true, Ordering::Release);
         if let Some(socket) = socket {
             // Wake the blocking `accept()` immediately without polling.
-            let _ = UnixStream::connect(socket);
+            let _ = unix_socket::connect(socket);
         }
         let _ = self.thread.join();
     }
@@ -42,7 +40,7 @@ impl ListenerHandle {
 
 /// Shared state passed to [`accept_loop`].
 pub struct AcceptContext {
-    pub peers: PeerCheck,
+    pub peers: PeerVerifier,
     pub stop_flag: Arc<AtomicBool>,
     pub host: Host,
     pub session: Session,
@@ -62,7 +60,7 @@ pub fn start_listener(
         .map_err(|err| format!("cannot prepare sockets directory: {err}"))?;
     sockets::remove_stale(&dir);
     let (socket, listener) = bind_unique_socket(&dir)?;
-    let peers = match harden_socket(&socket).and_then(PeerCheck::new) {
+    let peers = match harden_socket(&socket).and_then(PeerVerifier::new) {
         Ok(peers) => peers,
         Err(err) => {
             sockets::remove(&socket);
@@ -96,7 +94,7 @@ fn bind_unique_socket(dir: &Path) -> Result<(PathBuf, UnixListener), String> {
     let mut last_err = String::new();
     for _ in 0..MAX_BIND_ATTEMPTS {
         let socket = sockets::new_socket_path(dir);
-        match UnixListener::bind(&socket) {
+        match unix_socket::bind(&socket) {
             Ok(listener) => return Ok((socket, listener)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 last_err = sockets::format_bind_error(&socket, &err);
@@ -109,8 +107,7 @@ fn bind_unique_socket(dir: &Path) -> Result<(PathBuf, UnixListener), String> {
 
 /// Leaves the socket to its owner alone and returns the owner's uid.
 pub fn harden_socket(socket: &Path) -> io::Result<u32> {
-    fs::set_permissions(socket, fs::Permissions::from_mode(sockets::SOCKET_MODE))?;
-    Ok(fs::metadata(socket)?.uid())
+    unix_socket::harden_socket(socket)
 }
 
 /// Serves every same-user agent that connects, up to [`MAX_MCP_CONNECTIONS`]
@@ -130,8 +127,8 @@ pub fn accept_loop(listener: &UnixListener, ctx: &AcceptContext) {
         if ctx.stop_flag.load(Ordering::Acquire) {
             break;
         }
-        let stream = match ctx.peers.verify(stream) {
-            Ok(stream) => stream,
+        let (stream, _creds) = match ctx.peers.verify(stream) {
+            Ok(verified) => verified,
             Err(err) => {
                 eprintln!("ruvi-mcp: connection refused: {err}");
                 continue;
@@ -159,3 +156,7 @@ pub fn accept_loop(listener: &UnixListener, ctx: &AcceptContext) {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "peer_tests.rs"]
+mod peer_tests;

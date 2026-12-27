@@ -10,14 +10,9 @@ publish = false
 
 [dependencies]
 # Pinned to a commit on Ruvi's main, so it only moves when this line changes.
-ruvi-plugin-sdk = { version = "0.3.0", git = "https://github.com/Rue0612/ruvi", rev = "618adc7bb2809a208adc348139ded92d2378f0c9" }
+ruvi-plugin-sdk = { version = "0.3.0", git = "https://github.com/Rue0612/ruvi", rev = "3241b0ef8d6ef9cd06de783d943aef5f9ade0141", features = ["unix-socket"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-
-# Only for the uid of a socket peer (`src/peer.rs`). Drop it when std's
-# `UnixStream::peer_cred` is stable (rust-lang/rust#42839).
-[target.'cfg(unix)'.dependencies]
-tokio = { version = "1.54.1", default-features = false, features = ["net", "rt"] }
 
 [dev-dependencies]
 tempfile = "3.27"

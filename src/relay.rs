@@ -9,6 +9,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 
+use ruvi_plugin_sdk::unix_socket;
+
 use crate::sockets;
 
 /// Environment variable naming the socket to use, instead of searching.
@@ -62,14 +64,14 @@ fn relay_stream<R: io::Read, W: io::Write>(reader: &mut R, writer: &mut W) -> io
 
 fn connect(args: &[String]) -> Result<UnixStream, String> {
     if let Some(socket) = explicit_socket(args, env::var_os(SOCKET_ENV).map(PathBuf::from))? {
-        return UnixStream::connect(&socket)
+        return unix_socket::connect(&socket)
             .map_err(|err| format!("cannot connect to {}: {err}", socket.display()));
     }
     let cwd = env::current_dir().map_err(|err| format!("no working directory: {err}"))?;
     let cwd = cwd.canonicalize().unwrap_or(cwd);
     let dir = data_dir()?.join(sockets::SOCKETS_DIR);
     for socket in sockets::candidates(&dir, &cwd) {
-        if let Ok(stream) = UnixStream::connect(&socket) {
+        if let Ok(stream) = unix_socket::connect(&socket) {
             return Ok(stream);
         }
     }

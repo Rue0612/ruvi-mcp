@@ -10,20 +10,22 @@ use std::collections::hash_map::RandomState;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{self, Write as _};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ruvi_plugin_sdk::unix_socket;
 use serde::{Deserialize, Serialize};
 
 /// Directory, inside the plugin's data directory, that holds the sockets.
 pub const SOCKETS_DIR: &str = "sockets";
 /// Mode of the sockets directory: owner only.
-pub const SOCKETS_DIR_MODE: u32 = 0o700;
+#[cfg(test)]
+pub const SOCKETS_DIR_MODE: u32 = unix_socket::PRIVATE_DIR_MODE;
 /// Mode of the Unix socket file: owner only.
-pub const SOCKET_MODE: u32 = 0o600;
+#[cfg(test)]
+pub const SOCKET_MODE: u32 = unix_socket::SOCKET_MODE;
 /// Mode of private metadata and state files: owner only.
 pub const PRIVATE_FILE_MODE: u32 = 0o600;
 const SOCKET_EXT: &str = "sock";
@@ -53,32 +55,8 @@ pub struct SocketInfo {
 /// The sockets directory, created with mode 0700 if needed.
 pub fn sockets_dir(data_dir: &Path) -> io::Result<PathBuf> {
     let dir = data_dir.join(SOCKETS_DIR);
-    match fs::symlink_metadata(&dir) {
-        Ok(meta) => ensure_real_dir(&dir, &meta)?,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(SOCKETS_DIR_MODE)
-                .create(&dir)?;
-            let meta = fs::symlink_metadata(&dir)?;
-            ensure_real_dir(&dir, &meta)?;
-        }
-        Err(err) => return Err(err),
-    }
-    // An older directory may have been created with another mode.
-    fs::set_permissions(&dir, fs::Permissions::from_mode(SOCKETS_DIR_MODE))?;
+    unix_socket::ensure_private_dir(&dir)?;
     Ok(dir)
-}
-
-fn ensure_real_dir(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    let kind = meta.file_type();
-    if kind.is_symlink() || !kind.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} must be a real directory", path.display()),
-        ));
-    }
-    Ok(())
 }
 
 /// A new, compact, unique socket path in `dir`.
@@ -214,17 +192,10 @@ pub fn remove(socket: &Path) {
 /// bridge that crashed). Non-socket entries are left untouched.
 pub fn remove_stale(dir: &Path) {
     for socket in sockets_in(dir) {
-        if !is_socket_file(&socket) {
-            continue;
-        }
-        if UnixStream::connect(&socket).is_err() {
+        if unix_socket::cleanup_stale_socket(&socket).is_ok() {
             remove(&socket);
         }
     }
-}
-
-fn is_socket_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
 fn sockets_in(dir: &Path) -> Vec<PathBuf> {

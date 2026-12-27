@@ -13,7 +13,6 @@ mod buffers;
 mod connections;
 mod listener;
 mod panel;
-mod peer;
 mod plugin;
 mod relay;
 mod reviews;
