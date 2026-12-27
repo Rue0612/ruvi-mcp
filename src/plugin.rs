@@ -102,9 +102,11 @@ impl Plugin {
         };
         let hook_source = source.clone();
         let hook_ui = ui.clone();
-        connections.set_on_change(Arc::new(move || {
+        let refresh: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             hook_ui.refresh_if_open(hook_source.snapshot());
-        }));
+        });
+        connections.set_on_change(Arc::clone(&refresh));
+        reviews.set_on_change(refresh);
         Self {
             host,
             ui,
@@ -183,10 +185,7 @@ impl Plugin {
             },
             methods::REVIEW_RESOLVED => {
                 match serde_json::from_value::<ReviewResolvedParams>(params) {
-                    Ok(resolved) => {
-                        self.reviews.resolve(resolved);
-                        self.refresh_panel();
-                    }
+                    Ok(resolved) => self.reviews.resolve(resolved),
                     Err(err) => eprintln!("ruvi-mcp: bad review/resolved: {err}"),
                 }
             }
