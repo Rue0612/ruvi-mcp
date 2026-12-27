@@ -201,3 +201,39 @@ fn setup_transcript_contains_generic_json_and_claude_command() {
     assert!(text.contains("Active socket: /tmp/s/abc12345.sock"));
     assert!(text.contains("Bound root: /tmp/s/data (fallback:"));
 }
+
+#[test]
+fn status_view_escapes_special_characters_in_generic_json_and_fits_width() {
+    let exe_path = r#"/opt/my "quoted"\path/ruvi-mcp"#;
+    let snapshot = PanelSnapshot {
+        state: BridgeState::Listening(PathBuf::from("/tmp/s/abc12345.sock")),
+        clients: Vec::new(),
+        exe_path: exe_path.to_owned(),
+        missing_grants: Vec::new(),
+        root: Some(PathBuf::from("/workspace/project")),
+        root_is_fallback: false,
+        pending_reviews: 0,
+    };
+    let view = build_status_view(&snapshot);
+    assert_all_lines_fit(&view);
+
+    let lines = line_texts(&view);
+    let start = lines
+        .iter()
+        .position(|line| line == "Generic JSON:")
+        .expect("Generic JSON header")
+        + 1;
+    let end = lines
+        .iter()
+        .position(|line| line == "Claude Code:")
+        .expect("Claude Code header");
+    let snippet = lines[start..end]
+        .iter()
+        .map(|line| line.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let parsed: serde_json::Value = serde_json::from_str(&format!("{{{snippet}}}"))
+        .unwrap_or_else(|err| panic!("invalid JSON snippet `{snippet}`: {err}"));
+    assert_eq!(parsed["ruvi"]["command"], exe_path);
+    assert_eq!(parsed["ruvi"]["args"], json!(["connect"]));
+}
