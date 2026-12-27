@@ -38,6 +38,8 @@ fn disconnect_all_closes_peer_streams_and_resets_count() {
     let conns = Connections::new();
     let (s1, mut p1) = UnixStream::pair().unwrap();
     let (s2, mut p2) = UnixStream::pair().unwrap();
+    p1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    p2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let id1 = conns.try_register(s1, 4).unwrap();
     let id2 = conns.try_register(s2, 4).unwrap();
     conns.set_client_label(id1, "agent-a".to_owned());
@@ -49,7 +51,6 @@ fn disconnect_all_closes_peer_streams_and_resets_count() {
 
     let mut buf = [0u8; 1];
     for peer in [&mut p1, &mut p2] {
-        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         assert_eq!(peer.read(&mut buf).unwrap(), 0, "peer must observe EOF");
     }
 

@@ -270,3 +270,157 @@ fn columns_count_characters_not_bytes() {
 fn no_selection_text_outside_visual_modes() {
     assert_eq!(selected_text("normal", pos(0, 0), pos(0, 0), "x"), None);
 }
+
+fn count_symlink_metadata<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    SYMLINK_METADATA_CALLS.with(|calls| calls.set(0));
+    let out = f();
+    let count = SYMLINK_METADATA_CALLS.with(Cell::get);
+    (out, count)
+}
+
+#[test]
+fn find_resolved_reuses_known_root_for_symlinked_cwd_and_relative_buffers() {
+    let (_tmp, base) = temp_base();
+    let real_root = base.join("real/project");
+    fs::create_dir_all(real_root.join("src")).unwrap();
+    fs::write(real_root.join("src/a.rs"), "fn a() {}").unwrap();
+    let alias = base.join("alias");
+    std::os::unix::fs::symlink("real", &alias).unwrap();
+    let symlinked_root = alias.join("project");
+    let data = base.join("data");
+
+    let resolved_root = resolve_components(&symlinked_root).unwrap();
+    let resolved_data = resolve_components(&data).unwrap();
+    assert_eq!(resolved_root, real_root);
+
+    let state = state_with(
+        symlinked_root.to_str().unwrap(),
+        &["src/other.rs", "src/./a.rs"],
+    );
+    let wanted =
+        resolve_pre_resolved(Some(&resolved_root), Some(&resolved_data), "src/a.rs").unwrap();
+    let (found, calls) = count_symlink_metadata(|| {
+        find_resolved(&state, &wanted, Some((&symlinked_root, &resolved_root)))
+    });
+    assert_eq!(found.map(|b| b.buffer), Some(BufferRef(2)));
+    assert_eq!(
+        calls, 0,
+        "Pass 1 hit with matching known_root must do 0 stats"
+    );
+
+    // When state.cwd is a symlinked subdirectory different from session.root,
+    // cwd is resolved once and relative buffers still hit Pass 1.
+    let sub_cwd = symlinked_root.join("src");
+    let sub_state = state_with(sub_cwd.to_str().unwrap(), &["a.rs"]);
+    let cwd_depth = sub_cwd
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    let (found, calls) = count_symlink_metadata(|| {
+        find_resolved(&sub_state, &wanted, Some((&symlinked_root, &resolved_root)))
+    });
+    assert_eq!(found.map(|b| b.buffer), Some(BufferRef(1)));
+    // Resolving `alias` -> `real` adds 1 hop over raw component depth.
+    assert!(
+        calls <= cwd_depth + 2,
+        "expected O(D_cwd) stats, got {calls} (cwd_depth={cwd_depth})"
+    );
+}
+
+#[test]
+fn find_resolved_falls_back_to_pass_2_for_in_tree_symlinked_buffers() {
+    let (_tmp, base) = temp_base();
+    let root = base.join("project");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/real.rs"), "fn main() {}").unwrap();
+    std::os::unix::fs::symlink("src/real.rs", root.join("alias.rs")).unwrap();
+
+    let state = state_with(root.to_str().unwrap(), &["src/other.rs", "alias.rs"]);
+    let wanted = root.join("src/real.rs");
+    let found = find_resolved(&state, &wanted, Some((&root, &root)));
+    assert_eq!(found.map(|b| b.buffer), Some(BufferRef(2)));
+}
+
+#[test]
+fn find_resolved_handles_non_existent_target_paths() {
+    let (_tmp, base) = temp_base();
+    let root = base.join("project");
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    let state = state_with(root.to_str().unwrap(), &["src/unsaved.rs"]);
+    let unsaved = root.join("src/unsaved.rs");
+    let (found, calls) =
+        count_symlink_metadata(|| find_resolved(&state, &unsaved, Some((&root, &root))));
+    assert_eq!(found.map(|b| b.buffer), Some(BufferRef(1)));
+    assert_eq!(calls, 0, "unsaved buffer hit must succeed in Pass 1");
+
+    let missing = root.join("src/does_not_exist.rs");
+    assert!(find_resolved(&state, &missing, Some((&root, &root))).is_none());
+}
+
+#[test]
+fn resolve_pre_resolved_still_rejects_newly_created_symlink_escapes_live() {
+    let (_tmp, base) = temp_base();
+    let root = base.join("project");
+    let outside = base.join("outside");
+    let data = base.join("data");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::write(outside.join("secret.txt"), "secret").unwrap();
+
+    let resolved_root = resolve_components(&root).unwrap();
+    let resolved_data = resolve_components(&data).unwrap();
+
+    // Target is allowed before a symlink is planted.
+    assert_eq!(
+        resolve_pre_resolved(Some(&resolved_root), Some(&resolved_data), "escape.txt").unwrap(),
+        root.join("escape.txt")
+    );
+
+    // Planting a symlink after pre-resolution must be rejected immediately.
+    std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("escape.txt")).unwrap();
+    let err =
+        resolve_pre_resolved(Some(&resolved_root), Some(&resolved_data), "escape.txt").unwrap_err();
+    assert!(err.contains("outside the project root"), "{err}");
+}
+
+#[test]
+fn buffer_hit_at_200_buffers_issues_only_target_depth_metadata_calls() {
+    let (_tmp, base) = temp_base();
+    let root = base.join("project");
+    let data = base.join("data");
+    let nested = root.join("a/b/c");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    let mut rel_paths = Vec::with_capacity(200);
+    for i in 0..200 {
+        let rel = format!("a/b/c/file_{i:03}.rs");
+        fs::write(root.join(&rel), "fn f() {}").unwrap();
+        rel_paths.push(rel);
+    }
+    let path_refs: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
+    let state = state_with(root.to_str().unwrap(), &path_refs);
+
+    let resolved_root = resolve_components(&root).unwrap();
+    let resolved_data = resolve_components(&data).unwrap();
+    let target = "a/b/c/file_199.rs";
+    let expected_depth = resolved_root
+        .join(target)
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+
+    let (found, calls) = count_symlink_metadata(|| {
+        let wanted =
+            resolve_pre_resolved(Some(&resolved_root), Some(&resolved_data), target).unwrap();
+        find_resolved(&state, &wanted, Some((&root, &resolved_root))).map(|b| b.buffer)
+    });
+    assert_eq!(found, Some(BufferRef(200)));
+    assert_eq!(
+        calls, expected_depth,
+        "buffer hit at B=200 must issue exactly O(D_path) metadata calls"
+    );
+    assert!(calls <= 20, "expected <= 20 metadata calls, got {calls}");
+}

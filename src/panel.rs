@@ -280,7 +280,8 @@ fn push_client_lines(lines: &mut Vec<Vec<Span>>, clients: &[String], pending_rev
 }
 
 fn push_setup_summary(lines: &mut Vec<Vec<Span>>, exe_path: &str) {
-    let json_line = format!("\"ruvi\": {{ \"command\": \"{exe_path}\", \"args\": [\"connect\"] }}");
+    let escaped_exe = serde_json::to_string(exe_path).unwrap_or_else(|_| "\"ruvi-mcp\"".to_owned());
+    let json_line = format!("\"ruvi\": {{ \"command\": {escaped_exe}, \"args\": [\"connect\"] }}");
     let claude_line = format!("claude mcp add ruvi -- {} connect", shell_quote(exe_path));
 
     lines.push(vec![span("Connect an MCP agent", Style::Title)]);

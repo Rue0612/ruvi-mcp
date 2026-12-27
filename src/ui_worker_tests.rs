@@ -216,6 +216,56 @@ fn confirm_disconnect_cancels_reviews_only_when_user_confirms() {
 }
 
 #[test]
+fn open_setup_opens_fresh_tab_when_transcript_text_changes_and_reuses_new_tab() {
+    let (host, worker, rx) = spawn_worker();
+
+    // First `open_setup` opens tab 7 with initial transcript.
+    worker.open_setup("/tmp".to_owned(), "socket: /tmp/a.sock".to_owned());
+    let tab1 = recv_method(&rx, methods::TAB_OPEN);
+    ok_reply(&host, &tab1, &json!({ "tab": 7, "buffer": 21 }));
+    let sopen1 = recv_method(&rx, methods::EDITOR_STREAM_OPEN);
+    ok_reply(&host, &sopen1, &json!({ "stream": 1 }));
+    let swrite1 = recv_method(&rx, methods::EDITOR_STREAM_WRITE);
+    assert_eq!(swrite1["params"]["text"], "socket: /tmp/a.sock");
+    ok_reply(&host, &swrite1, &Value::Null);
+    let sclose1 = recv_method(&rx, methods::EDITOR_STREAM_CLOSE);
+    ok_reply(&host, &sclose1, &Value::Null);
+
+    // Unchanged text reuses tab 7 via `tab/focus`.
+    worker.open_setup("/tmp".to_owned(), "socket: /tmp/a.sock".to_owned());
+    let focus1 = recv_method(&rx, methods::TAB_FOCUS);
+    assert_eq!(focus1["params"]["tab"], 7);
+    ok_reply(&host, &focus1, &Value::Null);
+
+    // Open status panel, then trigger `open_setup` with updated text: must open a fresh tab and close panel.
+    worker.open_or_update(sample_snapshot());
+    let panel = recv_method(&rx, methods::UI_OPEN);
+    ok_reply(&host, &panel, &json!({ "view": 12 }));
+
+    worker.open_setup("/tmp".to_owned(), "socket: /tmp/b.sock".to_owned());
+    let tab2 = recv_method(&rx, methods::TAB_OPEN);
+    ok_reply(&host, &tab2, &json!({ "tab": 8, "buffer": 22 }));
+    let sopen2 = recv_method(&rx, methods::EDITOR_STREAM_OPEN);
+    ok_reply(&host, &sopen2, &json!({ "stream": 2 }));
+    let swrite2 = recv_method(&rx, methods::EDITOR_STREAM_WRITE);
+    assert_eq!(swrite2["params"]["text"], "socket: /tmp/b.sock");
+    ok_reply(&host, &swrite2, &Value::Null);
+    let sclose2 = recv_method(&rx, methods::EDITOR_STREAM_CLOSE);
+    ok_reply(&host, &sclose2, &Value::Null);
+    let close_panel = recv_method(&rx, methods::UI_CLOSE);
+    assert_eq!(close_panel["params"]["view"], 12);
+    ok_reply(&host, &close_panel, &Value::Null);
+
+    // Calling again with the new text focuses tab 8.
+    worker.open_setup("/tmp".to_owned(), "socket: /tmp/b.sock".to_owned());
+    let focus2 = recv_method(&rx, methods::TAB_FOCUS);
+    assert_eq!(focus2["params"]["tab"], 8);
+    ok_reply(&host, &focus2, &Value::Null);
+
+    host.close();
+}
+
+#[test]
 fn the_disconnect_question_offers_the_safe_answer_first() {
     let question = disconnect_question(1);
     let first = &question.choices[0];

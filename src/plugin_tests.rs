@@ -98,10 +98,7 @@ fn accept_loop_enforces_connection_cap_and_releases_permits() {
     let listener = UnixListener::bind(&sock_path).unwrap();
     let owner = harden_socket(&sock_path).unwrap();
     let (tx, _rx) = mpsc::sync_channel(HOST_CHANNEL_CAPACITY);
-    let session = Session {
-        root: Some(tmp.path().to_path_buf()),
-        data_dir: tmp.path().to_path_buf(),
-    };
+    let session = Session::new(Some(tmp.path().to_path_buf()), tmp.path().to_path_buf());
     let stop_flag = Arc::new(AtomicBool::new(false));
     let ctx = AcceptContext {
         peers: PeerCheck::new(owner).unwrap(),
@@ -175,6 +172,26 @@ fn recv_request(rx: &mpsc::Receiver<Value>, expected_method: &str) -> Value {
             return msg;
         }
     }
+}
+
+fn render_view_lines(view: &Value) -> String {
+    view["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            line.as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["text"].as_str().unwrap())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn msg_text(req: &Value) -> &str {
+    req["params"]["message"].as_str().unwrap()
 }
 
 fn init_with_grants(plugin: &mut Plugin, rx: &mpsc::Receiver<Value>, data_dir: &Path, root: &Path) {
@@ -313,19 +330,7 @@ fn missing_grants_and_fallback_root_appear_in_snapshot_and_panel() {
         &json!({ "id": 2, "method": "command/run", "params": { "name": "Mcp", "args": "" } }),
     );
     let open = recv_request(&rx, methods::UI_OPEN);
-    let rendered = open["params"]["lines"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|line| {
-            line.as_array()
-                .unwrap()
-                .iter()
-                .map(|span| span["text"].as_str().unwrap())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let rendered = render_view_lines(&open["params"]);
     assert!(rendered.contains("degraded (missing grants)"), "{rendered}");
     assert!(rendered.contains("Fallback: no project root"), "{rendered}");
     plugin.handle(&json!({ "id": open["id"], "result": { "view": 1 } }));
@@ -343,34 +348,19 @@ fn panel_actions_notify_and_disconnect_confirms_when_reviews_are_pending() {
     // `s` (stop) emits notification.
     plugin.handle(&json!({ "method": "ui/key", "params": { "view": 1, "action": "stop" } }));
     let stop_note = recv_request(&rx, methods::UI_NOTIFY);
-    assert!(
-        stop_note["params"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("stopped")
-    );
+    assert!(msg_text(&stop_note).contains("stopped"));
     plugin.handle(&json!({ "id": stop_note["id"], "result": null }));
 
     // `r` (start) emits notification.
     plugin.handle(&json!({ "method": "ui/key", "params": { "view": 1, "action": "start" } }));
     let start_note = recv_request(&rx, methods::UI_NOTIFY);
-    assert!(
-        start_note["params"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("listening")
-    );
+    assert!(msg_text(&start_note).contains("listening"));
     plugin.handle(&json!({ "id": start_note["id"], "result": null }));
 
     // `d` (disconnect) with no pending reviews notifies directly.
     plugin.handle(&json!({ "method": "ui/key", "params": { "view": 1, "action": "disconnect" } }));
     let disc_note = recv_request(&rx, methods::UI_NOTIFY);
-    assert!(
-        disc_note["params"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("no active clients")
-    );
+    assert!(msg_text(&disc_note).contains("no active clients"));
     plugin.handle(&json!({ "id": disc_note["id"], "result": null }));
 
     // `d` (disconnect) with a pending review prompts via `ui/confirm`.
@@ -382,20 +372,10 @@ fn panel_actions_notify_and_disconnect_confirms_when_reviews_are_pending() {
     }
     plugin.handle(&json!({ "method": "ui/key", "params": { "view": 1, "action": "disconnect" } }));
     let confirm = recv_request(&rx, methods::UI_CONFIRM);
-    assert!(
-        confirm["params"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("1 edit review")
-    );
+    assert!(msg_text(&confirm).contains("1 edit review"));
     plugin.handle(&json!({ "id": confirm["id"], "result": { "choice": "disconnect" } }));
     let confirmed_note = recv_request(&rx, methods::UI_NOTIFY);
-    assert!(
-        confirmed_note["params"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("cancelled 1 pending")
-    );
+    assert!(msg_text(&confirmed_note).contains("cancelled 1 pending"));
     plugin.handle(&json!({ "id": confirmed_note["id"], "result": null }));
     assert_eq!(waiter.join().unwrap(), None);
 
@@ -469,6 +449,44 @@ fn long_data_dir_reports_xdg_data_home_guidance() {
         other => panic!("expected path-length Error state, got {other:?}"),
     }
 
+    plugin.shutdown_all();
+    plugin.host.close();
+}
+
+#[test]
+fn pending_review_lifecycle_refreshes_open_status_panel() {
+    use ruvi_plugin_sdk::protocol::ReviewId;
+    let (mut plugin, rx) = plugin();
+    let data = tempfile::tempdir_in("/tmp").unwrap();
+    init_with_grants(&mut plugin, &rx, data.path(), data.path());
+    plugin.handle(
+        &json!({ "id": 10, "method": "command/run", "params": { "name": "Mcp", "args": "" } }),
+    );
+    let open = recv_request(&rx, methods::UI_OPEN);
+    plugin.handle(&json!({ "id": open["id"], "result": { "view": 5 } }));
+    let next_update = |p: &mut Plugin| {
+        let req = recv_request(&rx, methods::UI_UPDATE);
+        let text = render_view_lines(&req["params"]);
+        p.handle(&json!({ "id": req["id"], "result": null }));
+        text
+    };
+    let w1 = thread::spawn({
+        let r = plugin.reviews.clone();
+        move || r.wait(ReviewId(101))
+    });
+    assert!(next_update(&mut plugin).contains("Reviews: 1 pending (d will cancel)"));
+    plugin.handle(&json!({ "method": methods::REVIEW_RESOLVED, "params": { "review": 101, "decision": "accepted", "applied": [] } }));
+    assert!(!next_update(&mut plugin).contains("Reviews:"));
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    assert!(w1.join().unwrap().is_some());
+    let w2 = thread::spawn({
+        let r = plugin.reviews.clone();
+        move || r.wait(ReviewId(102))
+    });
+    assert!(next_update(&mut plugin).contains("Reviews: 1 pending"));
+    plugin.reviews.cancel_all();
+    assert!(!next_update(&mut plugin).contains("Reviews:"));
+    assert_eq!(w2.join().unwrap(), None);
     plugin.shutdown_all();
     plugin.host.close();
 }
