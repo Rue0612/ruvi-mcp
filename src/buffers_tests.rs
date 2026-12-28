@@ -35,6 +35,20 @@ fn temp_base() -> (tempfile::TempDir, PathBuf) {
     (tmp, base)
 }
 
+fn resolve(root: Option<&Path>, data_dir: &Path, raw: &str) -> Result<PathBuf, String> {
+    validate_raw_path(raw)?;
+    let resolved_root = root.map(resolve_components).transpose()?;
+    let resolved_data_dir = (!data_dir.as_os_str().is_empty())
+        .then(|| resolve_components(data_dir))
+        .transpose()?;
+    resolve_pre_resolved(resolved_root.as_deref(), resolved_data_dir.as_deref(), raw)
+}
+
+fn find<'a>(state: &'a EditorStateResult, path: &Path) -> Option<&'a BufferInfo> {
+    let wanted = canonical(path);
+    find_resolved(state, &wanted, None)
+}
+
 #[test]
 fn relative_paths_resolve_from_the_project_root() {
     let (_tmp, base) = temp_base();
