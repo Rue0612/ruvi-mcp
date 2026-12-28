@@ -29,25 +29,6 @@ enum Step {
     Normal(OsString),
 }
 
-/// Resolves a path given by an agent, following symlinks safely (including
-/// dangling symlinks), confining it to `root` when present, and denying any
-/// path inside the plugin's `data_dir`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "preserved helper for callers with unresolved boundaries; hot paths use resolve_pre_resolved"
-    )
-)]
-pub fn resolve(root: Option<&Path>, data_dir: &Path, raw: &str) -> Result<PathBuf, String> {
-    validate_raw_path(raw)?;
-    let resolved_root = root.map(resolve_components).transpose()?;
-    let resolved_data_dir = (!data_dir.as_os_str().is_empty())
-        .then(|| resolve_components(data_dir))
-        .transpose()?;
-    resolve_pre_resolved(resolved_root.as_deref(), resolved_data_dir.as_deref(), raw)
-}
-
 /// Resolves a path given by an agent against pre-resolved `resolved_root` and
 /// `resolved_data_dir` boundaries.
 ///
@@ -196,21 +177,6 @@ pub fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
-}
-
-/// The open buffer showing `path`, if any. Buffer paths relative to Ruvi's
-/// working directory are resolved against it.
-#[must_use]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "preserved helper for callers with unresolved paths; hot paths use find_resolved"
-    )
-)]
-pub fn find<'a>(state: &'a EditorStateResult, path: &Path) -> Option<&'a BufferInfo> {
-    let wanted = canonical(path);
-    find_resolved(state, &wanted, None)
 }
 
 /// The open buffer showing an already-resolved `wanted` path, if any.
