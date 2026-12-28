@@ -145,6 +145,7 @@ fn propose_edit_answers_with_the_users_decision() {
         dirs.root.join("src/main.rs").to_str().unwrap()
     );
     assert_eq!(asked["params"]["changes"][0]["edits"][0], edit);
+    assert!(asked["params"]["changes"][0].get("delete").is_none());
     ruvi.answer(&asked, &json!({ "review": 9 }));
     ruvi.send(
         &json!({ "jsonrpc": "2.0", "method": "review/resolved", "params": {

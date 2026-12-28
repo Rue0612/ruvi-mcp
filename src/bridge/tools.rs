@@ -164,6 +164,7 @@ impl Bridge {
                 buffer: None,
                 version: args.version,
                 edits: args.edits,
+                delete: false,
             }],
         };
         let proposed: ReviewProposeResult = self
