@@ -46,6 +46,8 @@ fn status_view_shows_listening_state_clients_and_keys() {
     assert_eq!(view.kind, ViewKind::Float);
     assert_eq!(view.title.as_deref(), Some(PANEL_TITLE));
     assert!(!view.list);
+    let wire = serde_json::to_value(&view).unwrap();
+    assert!(wire.get("cursor").is_none());
     assert_all_lines_fit(&view);
 
     let text = all_text(&view);
