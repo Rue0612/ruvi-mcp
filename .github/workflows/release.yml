@@ -164,7 +164,8 @@ jobs:
   publish:
     name: Publish GitHub release
     needs: assemble
-    if: startsWith(github.ref, 'refs/tags/v')
+    # A run by hand never publishes, on a tag either.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

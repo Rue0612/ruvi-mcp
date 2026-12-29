@@ -17,6 +17,40 @@ fn concurrency_group(workflow: &str) -> String {
         .to_owned()
 }
 
+fn job_if(workflow: &str, job: &str) -> String {
+    let text = workflow_text(workflow);
+    let mut lines = text.lines();
+    assert!(
+        lines.any(|line| line.trim_end() == "jobs:"),
+        "{workflow} is missing a top-level jobs: section"
+    );
+
+    let job_header = format!("  {job}:");
+    let mut in_job = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !in_job {
+            if !line.starts_with(' ') {
+                break;
+            }
+            if line.trim_end() == job_header {
+                in_job = true;
+            }
+            continue;
+        }
+        if !line.starts_with("    ") || line.trim_end() == "    steps:" {
+            break;
+        }
+        if let Some(expr) = line.strip_prefix("    if:") {
+            return expr.trim().to_owned();
+        }
+    }
+    panic!("{workflow} jobs.{job} is missing an if: condition");
+}
+
 /// `release.yml` calls `ci.yml`, where `github.workflow` is the caller's
 /// name. A shared group makes GitHub cancel the CI job as a deadlock, so a
 /// version tag would never publish.
@@ -24,6 +58,21 @@ fn concurrency_group(workflow: &str) -> String {
 fn release_and_the_ci_it_calls_use_different_concurrency_groups() {
     assert!(concurrency_group("ci.yml").contains("github.workflow"));
     assert!(!concurrency_group("release.yml").contains("github.workflow"));
+}
+
+/// `release.yml` allows manual `workflow_dispatch` runs, so `jobs.publish`
+/// must require a `push` event on a `v*` tag to keep manual runs as dry runs.
+#[test]
+fn publish_job_only_runs_on_tag_push() {
+    let expr = job_if("release.yml", "publish");
+    assert!(
+        expr.contains("github.event_name == 'push'"),
+        "release.yml jobs.publish must require push events: {expr}"
+    );
+    assert!(
+        expr.contains("startsWith(github.ref, 'refs/tags/v')"),
+        "release.yml jobs.publish must require a v* tag ref: {expr}"
+    );
 }
 
 /// GitHub Actions isolates pull request caches from version tags and `main`,
