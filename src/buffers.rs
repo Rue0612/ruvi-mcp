@@ -39,18 +39,16 @@ pub fn resolve_pre_resolved(
     resolved_data_dir: Option<&Path>,
     raw: &str,
 ) -> Result<PathBuf, String> {
+    let root = resolved_root.ok_or("Ruvi has no project root; open a project first")?;
     validate_raw_path(raw)?;
     let candidate = Path::new(raw);
     let full = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
-        let root = resolved_root.ok_or("Ruvi has no project root; give an absolute path")?;
         root.join(candidate)
     };
     let resolved = resolve_components(&full)?;
-    if let Some(root) = resolved_root
-        && !resolved.starts_with(root)
-    {
+    if !resolved.starts_with(root) {
         return Err("path is outside the project root".to_owned());
     }
     if let Some(data_dir) = resolved_data_dir
@@ -58,7 +56,43 @@ pub fn resolve_pre_resolved(
     {
         return Err("path is inside the plugin data directory".to_owned());
     }
+    reject_sensitive_path(&resolved)?;
     Ok(resolved)
+}
+
+/// Non-secret env template suffixes that remain readable.
+const ALLOWED_ENV_TEMPLATE_SUFFIXES: &[&str] = &["example", "sample", "template"];
+
+fn reject_sensitive_path(path: &Path) -> Result<(), String> {
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        if let Some(name) = name.to_str()
+            && name.eq_ignore_ascii_case(".git")
+        {
+            return Err("path is inside .git".to_owned());
+        }
+    }
+    if let Some(name) = path.file_name().and_then(|name| name.to_str())
+        && is_secret_env_file(name)
+    {
+        return Err("path is a secret environment file".to_owned());
+    }
+    Ok(())
+}
+
+fn is_secret_env_file(name: &str) -> bool {
+    [".env", ".envrc"].iter().any(|prefix| {
+        name.strip_prefix(prefix).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.strip_prefix('.').is_some_and(|suffix| {
+                    !ALLOWED_ENV_TEMPLATE_SUFFIXES
+                        .iter()
+                        .any(|allowed| suffix.eq_ignore_ascii_case(allowed))
+                })
+        })
+    })
 }
 
 fn validate_raw_path(raw: &str) -> Result<(), String> {
