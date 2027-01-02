@@ -34,7 +34,7 @@ fn sanitize_display(raw: &str) -> String {
     out.trim_end().to_owned()
 }
 
-fn is_unsafe_display_char(ch: char) -> bool {
+pub(crate) fn is_unsafe_display_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,

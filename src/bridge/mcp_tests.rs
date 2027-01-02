@@ -181,3 +181,34 @@ fn protocol_version_negotiates_known_versions_and_defaults_to_latest() {
     assert_eq!(negotiate_version(Some("2099-01-01")), LATEST_MCP_VERSION);
     assert_eq!(negotiate_version(None), LATEST_MCP_VERSION);
 }
+
+#[test]
+fn show_message_strips_control_and_bidi_chars() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bridge, host, rx) = test_bridge(tmp.path());
+    let responder = thread::spawn(move || {
+        let confirm = rx.recv().unwrap();
+        host.complete(&json!({ "id": confirm["id"], "result": { "choice": approvals::ALLOW } }));
+        let notify = rx.recv().unwrap();
+        assert_eq!(notify["method"], methods::UI_NOTIFY);
+        let msg = notify["params"]["message"].as_str().unwrap().to_owned();
+        host.complete(&json!({ "id": notify["id"], "result": null }));
+        msg
+    });
+    let input = [
+        INITIALIZE.to_owned(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "show_message",
+                "arguments": { "message": "hi\u{001b}[31m\u{202e}world\n\tok" }
+            }
+        })
+        .to_string(),
+    ];
+    let _ = answers(&bridge, &input.join("\n"));
+    let shown = responder.join().unwrap();
+    assert_eq!(shown, "hi[31mworld\n\tok");
+}

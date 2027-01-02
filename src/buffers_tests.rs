@@ -68,9 +68,9 @@ fn relative_paths_resolve_from_the_project_root() {
         resolve(None, &data, "src/main.rs").is_err(),
         "no root, no guessing"
     );
-    assert_eq!(
-        resolve(None, &data, other_abs.to_str().unwrap()).unwrap(),
-        other_abs
+    assert!(
+        resolve(None, &data, other_abs.to_str().unwrap()).is_err(),
+        "no root, no arbitrary absolute path"
     );
 }
 
@@ -144,8 +144,8 @@ fn rejects_plugin_data_dir_even_without_root_or_when_nested_inside_root() {
         );
         let err = resolve(None, &data, secret).unwrap_err();
         assert!(
-            err.contains("plugin data directory"),
-            "must deny data_dir path when root is None ({secret}): {err}"
+            err.contains("no project root"),
+            "must deny path when root is None ({secret}): {err}"
         );
     }
     let err = resolve(
@@ -161,6 +161,36 @@ fn rejects_plugin_data_dir_even_without_root_or_when_nested_inside_root() {
         resolve(Some(&root), &data, sibling.to_str().unwrap()).unwrap(),
         sibling
     );
+}
+
+#[test]
+fn rejects_git_and_secret_env_files_but_allows_env_templates() {
+    let (_tmp, base) = temp_base();
+    let root = base.join("project");
+    let data = base.join("data");
+    for blocked in [
+        ".git/config",
+        ".GIT/HEAD",
+        "sub/.git/config",
+        ".env",
+        ".env.local",
+        "sub/.env.production",
+        ".envrc",
+        ".envrc.private",
+    ] {
+        let err = resolve(Some(&root), &data, blocked).unwrap_err();
+        assert!(
+            err.contains(".git") || err.contains("secret environment file"),
+            "must reject {blocked}: {err}"
+        );
+    }
+    for allowed in [".env.example", ".env.sample", ".env.template", "src/env.rs"] {
+        assert_eq!(
+            resolve(Some(&root), &data, allowed).unwrap(),
+            root.join(allowed),
+            "must allow {allowed}"
+        );
+    }
 }
 
 #[test]

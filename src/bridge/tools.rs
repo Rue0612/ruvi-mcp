@@ -53,7 +53,7 @@ impl Bridge {
             TOOL_GET_SELECTION => Ok(self.get_selection()),
             TOOL_GET_DIAGNOSTICS => Ok(self.get_diagnostics(&parse_args(arguments)?)),
             TOOL_PROPOSE_EDIT => Ok(self.propose_edit(parse_args(arguments)?)),
-            TOOL_SHOW_MESSAGE => Ok(self.show_message(parse_args(arguments)?)),
+            TOOL_SHOW_MESSAGE => Ok(self.show_message(&parse_args(arguments)?)),
             _ => Err((INVALID_PARAMS, format!("unknown tool {name}"))),
         }
     }
@@ -178,9 +178,16 @@ impl Bridge {
         to_text(&resolved)
     }
 
-    fn show_message(&self, args: ShowMessage) -> ToolResult {
+    fn show_message(&self, args: &ShowMessage) -> ToolResult {
+        let message: String = args
+            .message
+            .chars()
+            .filter(|&ch| {
+                matches!(ch, '\n' | '\t') || !crate::approvals::is_unsafe_display_char(ch)
+            })
+            .collect();
         let params = MessageParams {
-            message: args.message,
+            message,
             level: args.level.unwrap_or_default().to_protocol(),
         };
         let _: Value = self
